@@ -1,0 +1,6 @@
+memory/garmin/tokens.json
+memory/garmin/cache/
+**/__pycache__/
+*.pyc
+.venv/
+cli/*.egg-info/

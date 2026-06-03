@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "garmin-coach-cli"
+version = "0.1.0"
+description = "Non-interactive Garmin Connect data-access CLI (gcoach) for OpenClaw coaching skills"
+requires-python = ">=3.11"
+# Dependencies are intentionally NOT declared here. The target venv already has
+# garminconnect (v0.3.4, editable) + curl_cffi + requests + ua-generator installed.
+# garminconnect pins requires-python>=3.12, so letting pip re-resolve it on the
+# container's Python 3.11 would fail. We therefore install THIS package with
+# `pip install --no-deps -e .` (see deploy/install_cli.sh) and rely on the
+# pre-provisioned runtime deps. The only hard runtime import is `garminconnect`.
+dependencies = []
+
+[project.scripts]
+gcoach = "garmin_coach_cli.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["garmin_coach_cli*"]
