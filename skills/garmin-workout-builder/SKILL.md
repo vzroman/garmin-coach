@@ -1,0 +1,186 @@
+---
+name: garmin-workout-builder
+description: COMPILE a coaching intent into a Garmin-valid structured workout AND (after explicit approval) upload it to Garmin and put it on the Garmin calendar. Use when the user says "create/build a workout and add it to my Garmin", "put an easy run on my calendar", "upload this session to Garmin", "schedule tomorrow's intervals on my watch". Do NOT use to DESIGN paces/structure or periodize a training block (→ daniels-running-planner / garmin-plan-designer), to set write permissions (→ garmin-consent), or for readiness/load/recovery/debrief questions (→ the data skills).
+metadata: {"clawdbot":{"emoji":"🏗️","requires":{"bins":["gcoach"]}}}
+---
+
+# Garmin Workout Builder
+
+Turns a concrete coaching intent (sport, steps, targets, date) into a
+**Garmin-valid structured workout payload**, then — and only after the user
+explicitly approves a quoted preview — **uploads** it as a template and
+**schedules** it on the Garmin calendar. This skill OWNS the compile→upload→
+schedule write loop (S13 build + S14 write). It does not design the training
+itself: paces, periodization, and "what workout should I do" are upstream.
+
+## Must Read First
+
+Read these before doing anything that changes the user's Garmin account:
+
+- `/home/node/.openclaw/workspace/knowledge/garmin/workout-payloads.md` — the
+  typed-vs-raw payload model, step/target builders, sport quirks (swimming
+  sportTypeId=4; multisport/fitness → raw), deterministic naming + the
+  `[COACH-TEST]` test prefix, and the validation rules.
+- `/home/node/.openclaw/workspace/knowledge/garmin/consent-and-writes.md` — the
+  consent matrix and the MANDATORY preview→confirm(+echo) gate flow.
+- `/home/node/.openclaw/workspace/knowledge/garmin/audit-and-reproducibility.md`
+  — every write is audited with its Garmin IDs + an undo hint; how to query it.
+
+For error handling read
+`/home/node/.openclaw/workspace/knowledge/garmin/resilience.md`.
+
+## When to use
+
+- "Build me an easy 40-minute run and add it to my Garmin calendar for Tuesday."
+- "Put this interval session on my watch for tomorrow."
+- "Upload this workout to Garmin." / "Schedule my long run for Saturday."
+- "Take the workout you just designed and actually create + schedule it."
+
+## NOT this skill
+
+- DESIGN the workout/paces/periodization ("what should next week look like",
+  "give me a marathon block", "what pace for my threshold reps") →
+  `daniels-running-planner` (run paces/structure) or `garmin-plan-designer`
+  (periodization/persistence). Hand the structure here once it's decided.
+- Set/inspect write PERMISSIONS ("what can you change automatically", "ask me
+  before scheduling") → `garmin-consent`.
+- Readiness / load / recovery / debrief / profile / connection → the matching
+  `garmin-*` data skill.
+
+## CRITICAL workflow — preview, QUOTE, wait, then confirm
+
+This is the safety contract. Violating it can write to the user's real account.
+
+```text
+1. BUILD     gcoach workout build --spec <spec.json>        (offline; no write)
+2. VALIDATE  gcoach workout validate --spec <spec.json>     (offline; must be valid)
+3. PREVIEW   gcoach workout upload --spec <spec.json> --preview
+             gcoach workout schedule add --workout-id <id> --date <YYYY-MM-DD> --preview
+             (a bare write with NO --preview/--confirm ALSO defaults to preview —
+              it NEVER mutates — but pass --preview explicitly for clarity.)
+4. QUOTE     Show the user the LITERAL preview: name, date, sport, duration,
+             target(s), and the Garmin IDs (workoutId / scheduledWorkoutId).
+             For a destructive remove, show the echo_code too.
+5. WAIT      Get EXPLICIT user approval for THIS exact action. One approval is
+             not standing approval. NEVER auto-confirm.
+6. CONFIRM   Re-run the IDENTICAL command with --confirm <token>
+             (+ --echo <code> for a destructive schedule remove).
+```
+
+NEVER run `--confirm` in the same turn you minted the token without the user
+approving in between. If the user edits the workout or date, START OVER from
+preview — the old token is invalidated by the gate.
+
+## Routing Pseudocode
+
+```text
+if (the workout STRUCTURE is not yet decided — pace/steps/periodization)
+    -> NOT this skill: hand to daniels-running-planner / garmin-plan-designer
+       to design it, THEN come back here to compile+write.
+
+else if (user wants to create + put a concrete workout on Garmin)
+    -> write the intent spec (sport, steps, end/target, is_test_artifact, date)
+    -> gcoach workout build  --spec spec.json     # compile + inspect
+    -> gcoach workout validate --spec spec.json    # must be valid:true
+    -> gcoach workout upload --spec spec.json --preview   # QUOTE summary+token
+    -> [user approves] gcoach workout upload --spec spec.json --confirm <tok>
+       -> capture workoutId
+    -> gcoach workout schedule add --workout-id <id> --date <date> --preview
+       # QUOTE name+date+sport+workoutId+token
+    -> [user approves] gcoach workout schedule add --workout-id <id> \
+           --date <date> --confirm <tok>           # capture scheduledWorkoutId
+
+else if (user wants to REMOVE a coach-scheduled entry)
+    -> gcoach workout schedule remove --scheduled-id <scheduledWorkoutId> --preview
+       # DESTRUCTIVE: QUOTE the resolved name+date + echo_code
+    -> [user approves + repeats echo] gcoach workout schedule remove \
+           --scheduled-id <id> --confirm <tok> --echo <code>
+
+else if (user asks what is already on the calendar)
+    -> gcoach workout schedule list --start <date> --end <date>   (read-only)
+
+after any gcoach call -> parse `ok`; on ok:false follow resilience.md
+```
+
+## Representative Calls
+
+```bash
+# 1) Compile + validate the intent (OFFLINE — no Garmin write)
+gcoach workout build    --spec /tmp/easy40.json
+gcoach workout validate --spec /tmp/easy40.json     # require data.valid == true
+
+# 2) Upload the template (non-destructive; preview -> QUOTE -> confirm)
+gcoach workout upload --spec /tmp/easy40.json --preview
+gcoach workout upload --spec /tmp/easy40.json --confirm <TOKEN>   # -> data.workoutId
+
+# 3) Schedule it on a date (non-destructive; preview -> QUOTE -> confirm)
+gcoach workout schedule add --workout-id <ID> --date 2035-01-15 --preview
+gcoach workout schedule add --workout-id <ID> --date 2035-01-15 --confirm <TOKEN>
+# -> data.scheduledWorkoutId  (the CALENDAR-ENTRY id — different from workoutId)
+
+# 4) See what is scheduled in a window (read-only; cross-month is merged)
+gcoach workout schedule list --start 2035-01-13 --end 2035-01-19
+
+# 5) Remove a coach-scheduled entry (DESTRUCTIVE; preview -> QUOTE+echo -> confirm)
+gcoach workout schedule remove --scheduled-id <SCHEDULED_ID> --preview
+gcoach workout schedule remove --scheduled-id <SCHEDULED_ID> --confirm <TOKEN> --echo <CODE>
+```
+
+Example intent spec (`easy40.json`) — the skill reads athlete zones (LT HR/pace,
+FTP) and fills concrete target numbers; `is_test_artifact:true` prefixes the
+name with `[COACH-TEST]` and is REQUIRED while write-testing:
+
+```json
+{ "sport": "running", "name": "Easy 40min", "is_test_artifact": true,
+  "steps": [
+    {"type":"warmup","end":{"type":"time","value":300},"target":{"type":"heart.rate.zone","zone":2}},
+    {"type":"interval","end":{"type":"time","value":2100},"target":{"type":"heart.rate.zone","zone":2}},
+    {"type":"cooldown","end":{"type":"time","value":300},"target":{"type":"no.target"}} ] }
+```
+
+## Workflow Checklist
+
+1. Confirm the structure is DECIDED (sport, steps, targets, date). If not, hand
+   off to the design skill first.
+2. Write the intent spec; `build` then `validate`. Do NOT proceed unless
+   `validate` returns `valid:true` (fix the listed errors otherwise).
+3. `upload --preview`; QUOTE the literal summary (name, sport, duration,
+   target outline) to the user; WAIT for explicit approval; `upload --confirm`;
+   record the `workoutId`.
+4. `schedule add --preview`; QUOTE name + date + sport + workoutId; WAIT for
+   approval; `schedule add --confirm`; record the `scheduledWorkoutId`.
+5. To remove: `schedule remove --preview` (DESTRUCTIVE) — QUOTE the resolved
+   name + date + the echo code; WAIT for the user to approve AND repeat the
+   echo; then `--confirm <token> --echo <code>`.
+6. Report back the Garmin IDs and that the write was audited. Give a short
+   direct confirmation first, detail second.
+
+## Guardrails
+
+- **Always show name + date + duration + target + Garmin IDs before any write.**
+  Quote the CLI's literal preview; do not paraphrase the action you're about to
+  take. The user approves the EXACT thing they were shown.
+- **NEVER auto-confirm.** Never run `--confirm` (or `--echo`) without explicit
+  per-action user approval in between. A bare write defaults to preview by
+  design — rely on that, never try to force a write.
+- **Never schedule on today or a past date**, and never on a real user date
+  while write-testing — scheduling is constrained to the configured far-future
+  test week (`GCOACH_TEST_WEEK`, default 2035-01-13..19); the CLI refuses
+  otherwise. Only `[COACH-TEST]`-prefixed artifacts are created/scheduled in
+  this phase.
+- **R1 — do not confuse the two IDs.** `schedule add`/`upload` deal with the
+  template `workoutId`; `schedule remove` takes the calendar-entry
+  `scheduledWorkoutId`; `workout delete` takes the `workoutId`. The remove
+  preview RESOLVES and SHOWS the entry so you can confirm you have the right one.
+- **schedule remove only ever touches coach-authored future entries.** The CLI
+  guard refuses today/past dates and any entry the coach did not create
+  (provenance via the audit log). Never route around a refusal — surface it.
+- **Deterministic naming.** Reuse the CLI's naming (e.g. `W06 Tue - 4x800m
+  Threshold`); test artifacts carry the `[COACH-TEST]` prefix.
+- **Never print or store confirm tokens or Garmin auth tokens.** Treat the
+  confirm token as opaque; quote only the human-readable summary + echo code.
+- Every successful write is audited automatically; if an expected audit event is
+  missing, treat it as a problem, not as normal.
+- **apply-window REPLACE partial failure:** if an `apply-window` REPLACE fails
+  mid-batch, the old coach entry may be left transiently unscheduled — run the
+  emitted rollback manifest promptly to restore it.

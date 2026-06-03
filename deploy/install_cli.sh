@@ -46,6 +46,11 @@ remote "test -x ${PY} || python3.11 -m venv ${VENV}; ${PIP} install --quiet --up
 echo ">> 2. ensure garminconnect editable dep present"
 remote "${PY} -c 'import garminconnect' 2>/dev/null || ${PIP} install --quiet --ignore-requires-python -e ${DEPS_SRC}"
 
+echo ">> 2b. ensure pydantic present (enables typed workout models + typed upload_*)"
+remote "${PY} -c 'import pydantic' 2>/dev/null || ${PIP} install --quiet pydantic"
+echo ">> 2b. verify typed workout model + to_dict() (S13/R11)"
+remote "${PY} -c \"from garminconnect.workout import RunningWorkout; print('typed-model-ok' if RunningWorkout(workoutName='x', estimatedDurationInSecs=0, workoutSegments=[]).to_dict()['workoutName']=='x' else 'FAIL')\""
+
 echo ">> 3. install gcoach (--no-deps)"
 remote "${PIP} install --quiet --no-deps -e ${CLI_SRC}"
 

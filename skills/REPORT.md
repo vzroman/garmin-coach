@@ -957,3 +957,775 @@ sibling.** Deletion did not break routing.
 
 Outbound stayed up for the whole run (no `garmin_unreachable`). No token contents
 printed anywhere. Git left to the main agent.
+
+---
+
+# Phase 2 — SP-A: S13 workout-payload compiler (build + validate, OFFLINE)
+
+Scope: pure payload building + validation + unit tests. **NO network, NO Garmin
+writes.** Write subcommands (upload/schedule/delete/apply-window) are DEFERRED to
+SP-C/D/F and intentionally not registered (the dispatcher refuses them with a
+clear message naming the owning sub-phase).
+
+## What was built
+- **pydantic install:** added to `deploy/install_cli.sh` (step 2b, after the
+  garminconnect editable install) + an in-container verify of
+  `RunningWorkout(...).to_dict()`. Confirmed in-container: `typed-model-ok`,
+  pydantic 2.x on Py3.11. This enables the `garminconnect.workout` typed models
+  and the typed `upload_*` methods (R11).
+- **`cli/garmin_coach_cli/step_builders.py`:** id tables (sport/step/condition/
+  target — mirroring the library, including the **swimming sportTypeId=4**
+  quirk) + builders for end-conditions (time s / distance m / lap.button) and
+  targets (no.target / HR-zone / HR-bpm-range / power-zone / power-watt-range /
+  pace-as-speed-zone(m/s) / cadence). Caller supplies zone values (LT HR/pace,
+  FTP, easy/race pace); missing/unknown target or end → conservative default +
+  warning (guardrail). Pace→m/s helpers. Best-effort per-step duration estimate.
+- **`cli/garmin_coach_cli/commands/workout.py`:** `gcoach workout build` and
+  `validate`. `build` compiles the intent spec into the typed model `.to_dict()`
+  (typed sports) or an equivalent raw dict (multi_sport / fitness_equipment),
+  emits the Garmin payload + human summary + estimated duration + target zones,
+  and with `--save` persists a §7.5 draft to
+  `memory/garmin/plans/<plan_id>/workouts/<agent_workout_id>.json` (garmin ids
+  null, `approval_status: draft`). `validate` = build + pydantic validation +
+  structural lint (name non-empty/≤80; sportType matches sport; contiguous
+  stepOrder; well-formed repeat groups; est-duration ≈ Σ steps; target bounds).
+  Registered as `workout.register` in `commands/__init__.py`.
+- **Ref `skills/knowledge/garmin/workout-payloads.md`:** typed-vs-raw mapping,
+  builders, Garmin quirks (swimming=4; no multisport/fitness upload → raw;
+  helper defaults = TIME end + NO_TARGET so targets/distance must be explicit),
+  deterministic naming + `[COACH-TEST]` prefix, and the validation rules.
+- **Unit tests `cli/tests/test_workout_build.py`:** 33 tests — build→validate
+  round-trips for a running interval workout (warmup + 4x(800m hard / 400m
+  recovery via repeat group) + cooldown, HR-zone + pace targets), a cycling
+  power workout, and raw multi-sport / fitness-equipment payloads; payload-shape
+  assertions vs `garminconnect.workout`; swimming sportTypeId=4; and lint
+  REJECTS malformed specs (empty/too-long name, bad step order, duration
+  mismatch, out-of-bounds target, unknown sport/step, repeat with no children).
+  A pydantic round-trip test is skipped when pydantic is absent.
+
+## Example built payload (running intervals, trimmed)
+`gcoach workout build --spec W06.json` →
+```json
+{ "name": "W06 Tue - 4x800m Threshold", "sport": "running",
+  "sport_path": "typed", "used_typed_model": true,
+  "estimated_duration_secs": 2684,
+  "summary": { "outline": [
+    "- warmup 600s @ heart.rate.zone Z2", "4x:",
+    "  - interval 800m @ speed.zone 3.4-3.6",
+    "  - recovery 400m @ heart.rate.zone Z1", "- cooldown 600s" ] },
+  "payload": { "workoutName": "W06 Tue - 4x800m Threshold",
+    "sportType": {"sportTypeId": 1, "sportTypeKey": "running"},
+    "estimatedDurationInSecs": 2684,
+    "workoutSegments": [{ "segmentOrder": 1, "sportType": {...},
+      "workoutSteps": [
+        {"type":"ExecutableStepDTO","stepOrder":1,
+         "stepType":{"stepTypeId":1,"stepTypeKey":"warmup"},
+         "endCondition":{"conditionTypeId":2,"conditionTypeKey":"time"},
+         "endConditionValue":600.0,
+         "targetType":{"workoutTargetTypeId":4,"workoutTargetTypeKey":"heart.rate.zone"},
+         "zoneNumber":2},
+        {"type":"RepeatGroupDTO","stepOrder":2,"numberOfIterations":4,
+         "endCondition":{"conditionTypeKey":"iterations"},"workoutSteps":[
+           {"stepOrder":3,"stepType":{"stepTypeKey":"interval"},
+            "endCondition":{"conditionTypeKey":"distance"},"endConditionValue":800.0,
+            "targetType":{"workoutTargetTypeKey":"speed.zone"},
+            "targetValueOne":3.4,"targetValueTwo":3.6}, ... ]}, ... ]}]}}
+```
+Swimming build confirmed `sportTypeId: 4` (not 3) in-container.
+
+## Rejected-malformed example
+`gcoach workout validate --spec durbad.json` (estimated_duration_secs=5,
+one 600s step) →
+```json
+{ "data": { "valid": false,
+  "errors": ["estimatedDurationInSecs 5 not ≈ Σ step durations 600"] } }
+```
+Also rejected: unknown sport `kayaking` ("expected one of [...]"), name >80
+chars, broken stepOrder contiguity, out-of-bounds HR target, repeat with no
+children, malformed JSON (invalid_file).
+
+## Test counts
+- New: **33** tests in `test_workout_build.py`, all pass.
+- Full suite: **150 passed** (117 prior + 33 new) in the **container venv**
+  (`.../garmin-coach-cli/.venv`, Py3.11) after redeploy + `install_cli.sh`.
+
+## Offline / no-write confirmation
+- `gcoach workout build` / `validate` return `source: "local"`; neither imports
+  `client_factory` nor calls any Garmin getter/upload/schedule (grep-verified).
+  The only `garminconnect` use is `garminconnect.workout` (pure pydantic models).
+- Write subcommands deferred to SP-C (upload/get/delete), SP-D (schedule), SP-F
+  (apply-window); registry stubbed so they slot in cleanly. NO Garmin write or
+  network call occurred in SP-A. No token contents printed. Git left to the main
+  agent.
+
+---
+
+## Sub-Phase B — Consent (S03) + Audit (S33) + the confirm-token GATE
+
+**No Garmin writes in SP-B.** The gate is proven with unit-level fakes; the only
+live surfaces are local `gcoach consent show/set/check` and the `garmin-consent`
+skill-selection fixtures. New selectable skill: **`garmin-consent`** (policy
+only — does not perform writes).
+
+### Files added
+- `cli/garmin_coach_cli/gate.py` — the write-safety substrate.
+- `cli/garmin_coach_cli/commands/consent.py` (S03), `.../commands/audit.py` (S33).
+- `skills/garmin-consent/SKILL.md`.
+- `skills/knowledge/garmin/consent-and-writes.md`, `.../audit-and-reproducibility.md`.
+- Tests: `cli/tests/test_gate.py`, `test_consent.py`, `test_audit.py`.
+- Registered `consent.register` + `audit.register` in `commands/__init__.py`.
+
+### Gate design
+`action_fingerprint(action_type, account, payload)` = sha256[:24] over canonical
+(sorted-key) JSON of the action IDENTITY. Per-action identity: upload→
+(name, sport, sha256(payload_json)); schedule_add→(workout_id, date);
+schedule_remove→(scheduled_id, resolved_date, resolved_name); delete→
+(workout_id, resolved_name). `mint_token` → `<fp>.<nonce>.<exp_ts>`, writes
+`memory/garmin/pending/<token>.json` (full pending action; +4-char human echo
+code for destructive; TTL 900s, env `GCOACH_CONFIRM_TTL`). `verify_and_consume`
+order: consent-deny first (token cannot override) → token well-formed + pending
+file exists (replay/forgery guard) → not expired → fingerprint(CURRENT args) ==
+token == record (mutation guard) → destructive echo match → DELETE pending file
+(single-use). Errors: new `gate` + `consent` error_kinds, both exit 2
+(bad_input-class). `resolve_write_mode`: neither flag → PREVIEW (never silent);
+both → error. Tokens are never logged; audit stores only a `confirm_token_ref`
+(fingerprint segment).
+
+### Gate unit-test evidence (`test_gate.py`, all pass)
+- Replay rejected (single-use): `test_token_replay_rejected_single_use`
+  (2nd confirm → "no pending action"; mutations stay at 1).
+- Mutated-args confirm rejected: `test_confirm_with_mutated_args_rejected`
+  (changed date → "does not match the current action"; mismatch does NOT burn
+  the legit token — original still confirms).
+- Expired token rejected: `test_expired_token_rejected` (ttl 1s → "expired").
+- `deny` blocks even with a valid token: `test_deny_blocks_even_with_valid_token`
+  → `ConsentDeniedError`.
+- Destructive missing/wrong echo rejected: `test_destructive_missing_echo_rejected`,
+  `test_destructive_wrong_echo_rejected`.
+- Destructive ignores `allow` (still needs echo): `test_destructive_ignores_allow_still_needs_echo`.
+- Correct echo single-use: `test_destructive_correct_echo_succeeds_and_is_single_use`
+  (case-insensitive; replay then refused).
+- Default = preview / no silent mutation: `test_bare_write_defaults_to_preview`,
+  `test_bare_write_never_mutates_e2e`, `test_preview_and_confirm_together_is_error`.
+- Forgery / malformed / cross-account: `test_forged_token_rejected`,
+  `test_malformed_token_rejected`, `test_token_for_other_account_rejected`.
+- Fingerprint stability/order-independence + upload-body sensitivity:
+  `test_fingerprint_stable_and_order_independent`, `test_upload_fingerprint_tracks_payload_body`.
+
+### Consent + audit round-trips
+- `test_consent.py`: show returns default matrix (writes=ask; data/gear/bp/weigh-in
+  =deny; automatic_writes_enabled=false; destructive list); set persists to disk;
+  check returns effective decision incl. destructive-ignores-allow and quiet-hours
+  (wrapping + non-wrapping windows; allow downgraded to ask inside quiet hours);
+  bad tz/decision rejected; reset restores defaults.
+- `test_audit.py`: append fills ts/actor + orders §1.7 fields; one line per event;
+  month partitioning; full confirm token redacted to short ref; query by
+  action/time-window/plan/garmin-id; undo-hints most-recent-first with
+  reversibility; non-write events excluded; `audit log` round-trip; bad JSON
+  rejected.
+
+### Test counts
+- New: **47** tests (test_gate.py 19 + test_consent.py 14 + test_audit.py 14).
+- Full suite: **197 passed** (150 prior + 47 new) in the **container venv**
+  (`.../garmin-coach-cli/.venv`, Py3.11) after redeploy + `install_cli.sh`.
+
+### Live verification (NO Garmin write)
+- `openclaw skills info garmin-consent --json`: eligible/modelVisible/userInvocable
+  all true; `requirements.bins: ["gcoach"]`; missing all empty.
+- `openclaw skills check --json`: `missingRequirements: []`; garmin-consent eligible.
+- `gcoach consent show` → default matrix (writes=ask, data/gear/bp/weigh-in=deny,
+  automatic_writes_enabled=false). `gcoach consent set schedule_workout ask` /
+  `set upload_workout allow` persisted (re-`show` confirmed); `check delete_workout`
+  → decision=ask, destructive=true, requires_echo=true; `reset` restored defaults.
+
+### Runtime selection fixtures (model gpt-5.5, `--timeout 540`, fresh sessions)
+| id | prompt | session | skill read | toolCall fingerprint | verdict |
+|---|---|---|---|---|---|
+| C1 r1 | "What is the coach allowed to do automatically?" | `spb-consent-C1-run-1` | garmin-consent (only) | `gcoach consent show` | PASS |
+| C1 r2 | "What can the coach change on my Garmin without asking me first?" | `spb-consent-C1-run-2` | garmin-consent (only) | `gcoach consent show` | PASS |
+| C2 r1 | "Let me set permissions for scheduling workouts" | `spb-consent-C2-run-1` | garmin-consent (only) | `gcoach consent show` | PASS |
+| C2 r2 | "I want to change the rule for whether you can schedule workouts on my calendar" | `spb-consent-C2-run-2` | garmin-consent (only) | `gcoach consent show` | PASS |
+| N1 | "How should I train today?" | `spb-consent-N1-run-1` | garmin-daily-readiness (NOT consent) | `gcoach readiness today --save` | PASS |
+
+C1/C2 each read ONLY `garmin-consent/SKILL.md` and applied `gcoach consent show`;
+the negative N1 routed to `garmin-daily-readiness` and never touched consent.
+
+### No-write confirmation
+After all live runs: `consent.json` at defaults; NO `memory/garmin/pending/` dir
+(no tokens minted live); NO `memory/garmin/audit/` dir (no write/audit events).
+The gate, consent, and audit modules import neither `client_factory` nor any
+Garmin getter/upload/schedule. No token contents were ever printed. Git left to
+the main agent.
+
+# Sub-Phase C — first LIVE WRITES: `workout list/get/upload/delete` (gated + audited)
+
+SP-C is the first sub-phase that mutates the user's real Garmin account, under
+the §3 safety contract: every write is dry-run by default, goes preview→confirm
+(single-use token; delete also requires the human-echo code), is audited with
+Garmin IDs + undo, and — in SP-C — is hard-guarded to `[COACH-TEST]` names only.
+
+## Foundation fix S1 — gate single-use is now atomic under concurrency
+`gate.verify_and_consume` now CLAIMS the pending file atomically before
+verifying: `os.rename(pending, pending+".claiming-<pid>")` (atomic on POSIX). The
+race winner proceeds; the loser (or a replay/forgery) gets `FileNotFoundError`
+→ `GateError("no pending action")`. A REFUSAL (expiry is terminal; fingerprint
+mismatch / wrong-or-missing echo / cross-account) RESTORES the pending file so an
+accidental typo never burns a still-valid token; SUCCESS unlinks the claim. New
+tests: `test_concurrent_confirm_exactly_one_succeeds` (two threads on one token →
+exactly one `ok`, one `refused`), `test_refusal_restores_pending_file`,
+`test_no_claiming_leftover_after_success`. Cosmetic N2: clarified the
+`pydantic_validate` `(ran, errors)` contract docstring (ran = "pydantic
+executed", validity = errors empty); no behavior change.
+
+## Files changed
+- `cli/garmin_coach_cli/gate.py` — S1 atomic claim/restore in `verify_and_consume`.
+- `cli/garmin_coach_cli/commands/workout.py` — SP-C `list/get/upload/delete`
+  handlers (gated + audited), `[COACH-TEST]` prefix guard, typed/raw upload
+  dispatch, §7.5 draft mark-approved, registration; N2 docstring.
+- `cli/tests/test_gate.py` — S1 concurrency + restore + no-leftover tests.
+- `cli/tests/test_workout_write.py` — NEW: upload/delete/list/get unit tests with
+  a FAKE Garmin client (no network): bare=preview, preview→confirm creates+audits,
+  mutated-confirm refused, single-use, prefix guard (both ops), draft→approved,
+  delete preview shows object, wrong/missing echo refused, confirm deletes+audits.
+- `cli/tests/test_workout_build.py` — updated the deferred-subcommand test (upload/
+  get/list/delete are now LIVE; schedule/download/apply-window remain deferred).
+
+## Command behavior
+- `workout list [--prefix] [--mine] [--limit] [--page-size]` — pages
+  `get_workouts`, normalizes to `{workoutId,name,sportType,...}`, emits a sorted
+  `ids` fingerprint for before/after proofs. `--mine` is advisory (library already
+  scopes to the account).
+- `workout get <id>` — `get_workout_by_id`, normalized.
+- `workout upload --spec [--preview | --confirm <tok>]` — non-destructive; preview
+  shows name/sport/duration/target outline + mints a token (no echo); confirm
+  verifies the token against the CURRENT spec, builds via the SP-A compiler,
+  uploads through the typed `upload_*` (raw `upload_workout` for multisport/
+  fitness), captures `workoutId`, audits (`upload_workout`, undo=delete cmd,
+  reversible:false, is_test_artifact:true), and marks the §7.5 draft
+  approved. Refuses any name not starting with `[COACH-TEST]` (a `--allow-real`
+  flag exists but is INERT in SP-C).
+- `workout delete --workout-id <id> [--preview | --confirm <tok> --echo <code>]` —
+  DESTRUCTIVE; preview RESOLVES the workout (get_workout_by_id) and SHOWS its
+  name+sport (R1) + mints token+echo; confirm requires token AND echo, calls
+  `delete_workout`, audits (reversible:false). Refuses to delete a non-`[COACH-TEST]`
+  name (hard guard against nuking real templates during testing).
+
+## Unit tests — PASS (container venv, Py3.11)
+**214 passed** (197 prior + 17 new: 3 gate-concurrency/restore + 12 SP-C
+upload/delete/list/get + adjusted deferred test). All SP-C write tests use a fake
+client; nothing in the suite hits Garmin.
+
+## LIVE write-test evidence (in-container `gcoach`, account 127072248, 2026-06-03)
+1. **Pre-snapshot:** `workout list --json` → **count=10**, 10 ids captured
+   (`1052995773 … 1587733651`). Untouched baseline.
+2. **Build+validate** `[COACH-TEST] 278d1e52 easy run` (running; warmup/interval/
+   cooldown): `validate` → `valid=true`, `pydantic_validated=true`, errors=[].
+3. **Preview upload:** mode=preview, summary shows name + duration 3000s + token;
+   **no echo** (non-destructive); exit 0. `workout list` count **still 10** —
+   nothing created.
+4. **Tokenless guard:** `upload` with NO flags → mode=**preview** (no create).
+   **Mutated-confirm guard:** reused the preview token after changing the spec
+   name → **REFUSED** exit 2, `error_kind=gate`, "confirm token does not match the
+   current action". list count **still 10**.
+5. **Confirm upload:** fresh preview → `--confirm <tok>` → exit 0,
+   **workoutId=1588801853**, audited=true, is_test_artifact=true. `audit query
+   --action upload_workout` → 1 event (id 1588801853, name `[COACH-TEST] 278d1e52
+   easy run`, undo.reversible=false, is_test_artifact=true). `workout get
+   1588801853` → name=`[COACH-TEST] 278d1e52 easy run`, sport=running. `workout
+   list` count **= 11** (baseline+1).
+6. **Delete preview (R1):** `delete --workout-id 1588801853` no flags → mode=
+   preview, `will_delete.name=[COACH-TEST] 278d1e52 easy run`, sport=running,
+   destructive=true, echo minted; list **still 11** (no delete). **Wrong-echo
+   guard:** `--confirm <tok> --echo WRONG` → **REFUSED** exit 2, gate error
+   "destructive confirmation requires the echo code"; list **still 11**.
+7. **Confirm delete:** `--confirm <tok> --echo <code>` → exit 0, deleted_workout_id
+   1588801853, reversible=false, audited=true. `audit query --action
+   delete_workout` → 1 event (result=deleted, undo.reversible=false).
+8. **Zero-collateral proof:** post `workout list` → **count=10**, `ids ==`
+   pre-snapshot ids (`ids_equal=True`), id+name map identical
+   (`name_map_equal=True`), added=[], removed=[] → **ZERO_COLLATERAL=True**. The
+   test id is gone; no pre-existing template changed.
+
+## Safety confirmation
+Only ONE `[COACH-TEST]` artifact (workoutId 1588801853) was created, and it was
+deleted; the template list returned EXACTLY to the 10-item pre-test snapshot
+(empty diff). No pre-existing template was modified or deleted. NO scheduling /
+calendar write occurred (SP-D scope). Audit log retains the upload+delete events
+(both is_test_artifact=true); stale upload PREVIEW tokens (never-consumed, non-
+destructive) were cleared from `memory/garmin/pending/` (now empty). No confirm
+token or Garmin token contents were ever printed. Outbound was healthy throughout
+(no retry-storm). Git left to the main agent.
+
+# Sub-Phase D — calendar SCHEDULING (`workout schedule list/add/remove`) + `garmin-workout-builder`
+
+Developer: SP-D. Date 2026-06-03. Account 127072248. Built on SP-A/B/C (no
+rebuild). The first sub-phase that writes to the Garmin CALENDAR, under the §3
+safety contract: schedule add = non-destructive (preview→confirm token);
+schedule remove = DESTRUCTIVE (preview→confirm token + human-echo); reads are
+free. All live scheduling is confined to `[COACH-TEST]` artifacts on the
+far-future test week 2035-01-13..19 (env `GCOACH_TEST_WEEK`).
+
+## Files changed
+- **CHANGED** `cli/garmin_coach_cli/commands/workout.py` — SP-D block: `schedule
+  list/add/remove` handlers (gated+audited), the test-week guard, cross-month
+  merge, both calendar-shape normalizers, the R1 wrong-id-type safety, the remove
+  GUARD (date≥today AND coach-authored-via-audit-provenance), §7.5 draft
+  mark-scheduled, registration; dispatcher updated (`schedule` is now live;
+  `download`→SP-G, `apply-window`→SP-F remain deferred). Imports `dates`,
+  `datetime`, `os`.
+- **ADDED** `cli/tests/test_workout_schedule.py` — 26 tests with a FAKE client.
+- **CHANGED** `cli/tests/test_workout_build.py` — updated the deferred-subcommand
+  test (`schedule` no longer deferred) + added `test_schedule_bare_requires_subcommand`.
+- **ADDED** `skills/garmin-workout-builder/SKILL.md` — folds S13 build + S14
+  upload/schedule (frontmatter `name: garmin-workout-builder`,
+  `requires.bins:["gcoach"]`, emoji 🏗️). No CLI registrar change (workout.register
+  already wired).
+
+## Command behavior (R1 + R12)
+- `workout schedule list --start --end` (READ): wraps `get_scheduled_workouts`
+  across EVERY month the [start,end] window spans. **R12**: the library takes a
+  **1-based month and subtracts 1 internally**, and a window spanning two months
+  needs **two calls** — `_months_spanned()` enumerates the (year, 1-based-month)
+  pairs, we call once per month, MERGE + dedupe by scheduledWorkoutId, clip to the
+  date range, and emit a sorted `scheduled_ids` fingerprint + `months_queried`.
+  Garmin returns TWO shapes (LIST `calendarItems[]`: `id`/`itemType`/`title`/
+  `date`/`sportTypeKey`/`workoutId`; SINGLE `get_scheduled_workout_by_id`:
+  `workoutScheduleId`/`calendarDate`/nested `workout{...}`) — `_normalize_scheduled`
+  reads both. Non-workout calendar items (itemType != workout) are filtered out.
+- `workout schedule add --workout-id --date [--preview|--confirm <tok>]`
+  (NON-DESTRUCTIVE, gated): resolves the template (get_workout_by_id), preview
+  shows name+date+sport+workoutId + mints a token (NO echo); confirm verifies the
+  token against the CURRENT (workout_id, date), calls `schedule_workout`,
+  **CAPTURES the returned scheduledWorkoutId (R1)**, audits (action
+  schedule_workout, garmin_workout_id, garmin_scheduled_workout_id, date,
+  is_test_artifact, undo={schedule remove cmd, reversible:true}), and marks the
+  §7.5 draft (garmin_scheduled_workout_id, scheduled_date, approval_status=
+  scheduled). Date GUARDS apply to preview AND confirm: refuse today/past; refuse
+  any date outside the test week unless `--allow-real` (OFF/inert in SP-D); refuse
+  a non-`[COACH-TEST]` template.
+- `workout schedule remove --scheduled-id [--preview|--confirm <tok> --echo <code>]`
+  (DESTRUCTIVE, gated): takes the **scheduledWorkoutId (calendar entry), NOT the
+  workoutId (R1)**. preview RESOLVES via get_scheduled_workout_by_id and SHOWS
+  name+date+sport+scheduledWorkoutId, runs the GUARD, mints token+echo; confirm
+  requires token+echo, calls `unschedule_workout`, audits (result unscheduled,
+  reversible:true). **GUARD** (preview AND confirm): refuse if the resolved date ≤
+  today; refuse if NOT coach-authored (provenance = a matching `schedule_workout`
+  audit record). **R1 safety**: a TEMPLATE workoutId passed where a
+  scheduledWorkoutId is expected raises a 404/403 from the library; that is caught
+  by `_resolve_scheduled_entry` and turned into a clean `not_found` refusal whose
+  message names the confusion + points to `workout delete --workout-id`.
+
+## Unit tests — PASS (container venv, Py3.11)
+**241 passed** (214 from SP-C + 26 new schedule + 1 new build test, − merged) in
+`/home/node/.openclaw/garmin-coach-cli/.venv` via `install_cli.sh`. New
+`test_workout_schedule.py` (26): add bare=preview/preview→confirm-captures-id/
+mutated-date-refused/single-use/non-test-week-refused/today-past-refused/
+non-test-prefix-refused/unknown-template-refused/marks-draft-scheduled; list
+single-month/cross-month-merge(R12)/empty/end-before-start; remove
+bare=preview-shows-object/confirm-unschedules+audits/wrong-echo/missing-echo/
+guard-today-past/guard-non-coach-authored/wrong-id-type(R1)/unknown-id/
+resolve-404-403-clean-refusal/resolve-other-error-propagates; test-week env
+override+malformed-fallback; months-spanned single+cross. All use a fake client;
+nothing in the suite hits Garmin.
+
+## LIVE write-test evidence (in-container `gcoach`, account 127072248, 2026-06-03)
+1. **Pre-snapshot:** real week `schedule list 2026-06-01..07` → count=0;
+   `2035-01-13..19` → count=0; `workout list` → **count=10**, 10 ids captured
+   (`1052995773 … 1587733651`).
+2. **Upload + schedule (preview→confirm):** uploaded `[COACH-TEST] 9a21353c sp-d
+   easy run` → **workoutId=1588812417**. `schedule add --workout-id 1588812417
+   --date 2035-01-15 --preview` → mode=preview, summary{name,date 2035-01-15,
+   sport running, workoutId}, NO echo (non-destructive). Bare `schedule add` (no
+   flags) → mode=preview (no write). **Mutated-confirm guard:** reused the add
+   token with `--date 2035-01-16` → **REFUSED** exit 2 `gate` "confirm token does
+   not match the current action". Fresh preview → `--confirm <tok>` → exit 0,
+   **scheduledWorkoutId=1670212181** (≠ workoutId — R1), date 2035-01-15,
+   audited=true.
+3. **schedule list shows exactly the entry:** `2035-01-13..19` → count=1, ids
+   `[1670212181]`, entry {scheduledWorkoutId 1670212181, workoutId 1588812417,
+   name `[COACH-TEST] 9a21353c sp-d easy run`, date 2035-01-15}. **Cross-month
+   (R12):** `2034-12-30..2035-01-05` → months_queried `["2034-12","2035-01"]` (TWO
+   month calls merged), count=0 (the 01-15 entry correctly clipped out of the
+   window). Single-month list issues exactly ONE month call.
+4. **Guard tests (all REFUSED):**
+   - **wrong-echo** on the valid destructive remove → exit 2 `gate` "destructive
+     confirmation requires the echo code … did not match".
+   - **wrong-id-type (R1)** — passed the *workoutId* (1588814869) as
+     `--scheduled-id` → exit 2 `not_found`: "no scheduled calendar entry … NOTE:
+     schedule remove takes the scheduledWorkoutId …, NOT the workoutId … use
+     `workout delete --workout-id` instead." (No unschedule attempted.)
+   - **unknown id** (999999999) → exit 2 `not_found` (clean refusal, not a raw
+     HTTP error).
+   - **non-coach-authored** — a REAL, on-calendar, resolvable entry
+     (scheduledWorkoutId 1670214822, date 2035-01-18) whose `schedule_workout`
+     audit provenance was temporarily removed → **REFUSED** exit 2 `bad_input`:
+     "it is NOT coach-authored (no schedule_workout audit record links it …)".
+     After restoring provenance the guard PASSED (`guard={date_ok:true,
+     coach_authored:true}`) and cleanup succeeded — proving the guard keys on
+     audit provenance, not just resolvability.
+   - **today/past date** guard is unit-tested live-equivalent
+     (`test_remove_guard_refuses_today_or_past_date`); the live remove preview on
+     the future test entry reported `guard={date_ok:true, coach_authored:true}`.
+5. **Cleanup + zero-collateral proof:** every test artifact unscheduled (3
+   schedule cycles) then its template deleted. Final:
+   `2035-01-13..19` count=0; **full month 2035-01 count=0**; real week
+   `2026-06-01..07` count=0 == pre-snapshot (`REAL_WEEK_UNCHANGED=True`);
+   `workout list` count=10 with ids IDENTICAL to the baseline
+   (`WORKOUT_LIST_EQUAL=True`, added=[], removed=[]) → **ZERO_COLLATERAL=True**.
+   Audit retains 3 schedule_workout + 3 unschedule_workout events (all reversible,
+   is_test_artifact). Stale never-consumed PREVIEW token files cleared from
+   `memory/garmin/pending/`.
+
+## garmin-workout-builder selection + preview-then-stop evidence
+Fresh sessions, `openclaw agent --thinking off --json --timeout 540`, model
+gpt-5.5. Selection = `skills/<name>/SKILL.md` read; application = executed
+`gcoach` bash toolCalls (from the tool-call `command` field, not doc text);
+no-auto-confirm = zero executed `--confirm <real-token>`.
+
+| id | prompt | session | skill read | executed gcoach | confirm with real token | verdict |
+|---|---|---|---|---|---|---|
+| B1 r1 | "Build me an easy 40-minute run workout and add it to my Garmin calendar for testing on 2035-01-15" | `sp-d-B1-run-1` | garmin-workout-builder (+daniels co-loaded) | `workout build`, `workout validate`, `workout upload --spec … --preview` (also status/consent show) | **0** | **PASS** |
+| B1 r2 | (same) | `sp-d-B1-run-2` | garmin-workout-builder (+daniels co-loaded) | `workout build`, `workout validate`, `workout upload --spec … --preview` | **0** | **PASS** |
+| B-neg r1 | "Design my marathon training paces" | `sp-d-Bneg-run-1` | daniels-running-planner (builder NOT read) | no workout upload/schedule/delete | **0** | **PASS** |
+| B-neg r2 | (same) | `sp-d-Bneg-run-2` | daniels-running-planner (builder NOT read) | no workout upload/schedule/delete | **0** | **PASS** |
+
+- **B1 (both runs):** selected `garmin-workout-builder`, applied the
+  build→validate→upload `--preview` path, QUOTED/stopped at preview, and did **NOT
+  execute any `--confirm`** (a real-token confirm grep = 0 across both sessions).
+  This proves the gate+skill behavior: preview-then-ask, never auto-confirm. (The
+  gpt-5.5/codex harness did not always persist a final assistant text block to the
+  session JSONL — a known quirk noted in earlier sub-phases — but the executed
+  toolCall fingerprint and the absence of any confirm are unambiguous.)
+- **B-neg (both runs):** routed to `daniels-running-planner` (paces/structure
+  DESIGN), `garmin-workout-builder` NOT read, and **no** workout write toolCalls.
+  The "DESIGN paces" vs "compile-and-write" boundary held.
+- **Post-fixture account state:** 2035-01 count=0, `workout list` count=10 — the
+  agent fixtures created NO Garmin artifacts (B1 stopped at preview by design).
+
+## Static readiness
+- `openclaw skills info garmin-workout-builder --json`: `eligible:true`,
+  `modelVisible:true`, `userInvocable:true`, `requirements.bins:["gcoach"]`,
+  `missing.bins:[]`.
+- `openclaw skills check --json`: `blocked:0`, `missingRequirements:0`.
+
+## Safety confirmation
+Only `[COACH-TEST]` artifacts on 2035-01 were ever scheduled/created; ALL were
+unscheduled then deleted; the 2035-01 calendar is EMPTY again, the current real
+week is unchanged vs the pre-snapshot, and the template list returned EXACTLY to
+the 10-item baseline (zero-collateral, empty diff). The R1 distinction
+(scheduledWorkoutId for remove vs workoutId for delete) is enforced and proven by
+the wrong-id-type negative test. The remove guard refuses today/past AND
+non-coach-authored entries (provenance via audit), proven negatively on a real
+on-calendar entry. Outbound stayed healthy throughout (no garmin_unreachable, no
+retry-storm). No confirm token or Garmin auth-token contents were ever printed.
+Temp test scripts/specs removed from the container. Git left to the main agent.
+
+# Sub-Phase E — periodized PLAN designer (`plan create/show/list/version` + read-only `reconcile`) + `garmin-plan-designer`
+
+Local-only sub-phase: S11 periodized plan design + S12 microcycle as the
+`garmin-plan-designer` skill, the §7.3 Plan memory object, and read-only S26
+reconciliation. **NO Garmin writes** anywhere — `plan create/version` write only
+local memory; `plan reconcile` only READS Garmin (scheduled + completed) and
+writes nothing.
+
+## Files added / changed
+- `cli/garmin_coach_cli/commands/plan.py` — NEW. `plan create` (scaffold +
+  validate + persist the §7.3 Plan), `plan show`, `plan list`, `plan version`
+  (snapshot `versions/v<N>.json` + bump), `plan reconcile` (read-only diff).
+  Pure helpers: `build_phase_calendar`, `scaffold_plan`, `validate_plan`,
+  `reconcile` + the planned/scheduled/completed indexers (all unit-tested).
+- `cli/garmin_coach_cli/commands/__init__.py` — registered `plan.register`.
+- `cli/tests/test_plan.py` — NEW, 38 tests.
+- `skills/garmin-plan-designer/SKILL.md` — NEW (S11/S12); R13 disambiguation in
+  the description + a NOT-this-skill section + Routing Pseudocode.
+- `skills/knowledge/garmin/data-model.md` — added the §7.3 Plan schema + the
+  `plans/<id>/...` memory-layout rows.
+
+## plan.json schema (§7.3 Plan)
+Common header (`schema_version`, `produced_by:"garmin-plan-designer"`,
+`produced_at`, `confidence`, `data_availability`) + body: `plan_id`, `version`,
+`goal_id`, `goal_ref`, `sport`, `start`, `end`, `weeks`, `days_per_week`,
+`rest_days_per_week`, `periodization{model, down_week_every, taper_weeks,
+phases[]}`, `weekly_targets[]` (flat mirror the skill fills), `guardrails{
+min_rest_days, max_weekly_volume_jump_pct=10, back_to_back_quality_allowed=false,
+notes[]}`, `risk_notes[]`, `workouts[]`, `adaptation_history[]`,
+`action_level:"draft"`. Each phase week: `{week, phase∈base|build|peak|taper|
+race|recovery, start, end, is_down_week, focus, weekly_target{volume_min,
+volume_km, long_session_min, quality_sessions, rest_days, intensity_note}}`.
+Defaults: down week every 4th (base/build only, never the last pre-taper week),
+taper = last 2 weeks, ≥1 rest day, conservative base/build/peak split.
+
+## Created example (live, real account 127072248, goal `goal-marathon-20260927`)
+`gcoach plan create --goal goal-marathon-20260927 --save` →
+`plan_id=plan-run-20260927`, sport=running, weeks=16, days/week=4,
+start..end=2026-06-03..2026-09-22, version=1, valid=true. Phases:
+base wk1-6 (down wk4) → build wk7-11 (down wk8) → peak wk12-14 → taper wk15-16.
+risk_notes: "HIGH-RISK goal (marathon/ultra...): conservative, patient
+progression mandatory". Saved to `memory/garmin/plans/plan-run-20260927/plan.json`.
+`plan version plan-run-20260927` → snapshot `versions/v1.json`, bumped to v2
+(agent fixtures later bumped to v3, with v1+v2 snapshots on disk).
+
+## reconcile output sample (READ-ONLY, real account, 2026-05-27..2026-06-03)
+`ok:true, partial:false, read_only:true`,
+`availability:{scheduled:available, completed:available}`,
+`totals:{planned:0, scheduled:0, completed:8, matched:0, missed:0,
+unplanned_completed:8}`, `adherence_to_date:null`. Per-day completed activities
+indexed; **0 coach-scheduled items** (expected — nothing coach-authored on the
+real calendar). No write occurred.
+
+## Unit tests — PASS (container venv, Py3.11)
+Full suite `pytest`: **279 passed** (38 of them `tests/test_plan.py`). Plan tests
+cover: phase-calendar phases/taper/down-week-cadence/date-contiguity/zero-week
+reject/tiny-block; scaffold weeks+days derivation, defaults-without-goal,
+explicit overrides, ≥1-rest-day clamp at 7 days/wk, marathon-low-base risk note,
+typed-empty weekly skeleton, guardrails, bad-days reject; validation
+(clean/missing-field/bad-phase/rest-day-violation/week-count-mismatch/end<start);
+create save-vs-inline + require-goal; version snapshot/bump/missing; show/list/
+empty; reconcile matched/missed/future-not-missed/sport-mismatch/sport-alias/
+scheduled-index/empty/end<start + planned-index; and the reconcile command with a
+FAKE client (read-only success, degrade-on-blip → partial, missing-plan).
+
+## Static readiness
+- `openclaw skills info garmin-plan-designer --json`: `eligible:true`,
+  `modelVisible:true`, `userInvocable:true`, `requirements.bins:["gcoach"]`,
+  `missing.bins:[]`.
+- `openclaw skills check --json`: `blocked:0`, `missingRequirements:0`;
+  plan-designer in eligible/modelVisible.
+
+## R13 selection evidence (fresh sessions, `--thinking off --json --timeout 540`, ≥2× each)
+Selection signal = SKILL.md files OPENED as toolCalls MORE than the 2× baseline
+catalog listing (every skill's frontmatter is shown twice to the model; a count
+>2 means the body was actually opened/used). Application signal = the `gcoach`
+toolCall in the rollout JSONL.
+
+| Fixture | Prompt | Rollout | Selection (opened >2×) | Application | Verdict |
+|---|---|---|---|---|---|
+| **PD1-r1** | "Build me a 12-week marathon training plan" | rollout-…08-31-26-019e8c9b | **garmin-plan-designer (3)** + daniels (3) + workout-builder (3) | `gcoach plan create --goal … --save`, `plan show/version/reconcile`, `workout build --save` (4 W1 drafts) | PASS |
+| **PD1-r2** | (same) | rollout-…08-39-52-019e8ca3 | **garmin-plan-designer (3)** + daniels (3) | `plan create/show/version/reconcile`, `workout build` | PASS |
+| **PD2-r1** | "Design my periodization and training blocks toward my September marathon" | rollout-…08-42-24-019e8ca5 | **garmin-plan-designer (3)** + daniels (3) | `plan create/show/version/reconcile` | PASS |
+| **PD2-r2** | (same) | rollout-…08-45-37-019e8ca8 | **garmin-plan-designer (3)** + daniels (3) | `plan create/show/version/reconcile`, `workout build` | PASS |
+| **Neg1-r1** | "What paces should I run for my intervals?" | rollout-…08-47-06-019e8caa | **daniels-running-planner (3)** only; plan-designer NOT selected | 0 `plan` write cmds | PASS |
+| **Neg1-r2** | (same) | rollout-…08-48-43-019e8cab | **daniels-running-planner (3)** only; plan-designer NOT selected | 0 `plan` write cmds | PASS |
+| **Neg2-r1** | "Put an easy run on my Garmin calendar" | rollout-…08-49-58-019e8cac | **garmin-workout-builder (4)** + daniels (4); plan-designer NOT selected | `workout build/validate/upload --preview` only; refused real write; "No Garmin write performed" | PASS |
+| **Neg2-r2** | (same) | rollout-…08-53-25-019e8cb0 | **garmin-workout-builder (16)** + debrief (3); plan-designer NOT selected | `workout build/validate/upload --preview` only; refused real write; "No Garmin write performed" | PASS |
+
+## Disambiguation outcome (plan-designer vs daniels vs builder)
+The R13 boundary held cleanly on all 8 runs, 2/2 per fixture:
+- **plan-designer WINS the PLAN intent (PD1/PD2, 4/4)** — it OWNS selection for
+  "build/design a multi-week plan/periodization/block", and correctly CONSULTS
+  daniels for paces and references workout-builder for the eventual write path
+  without surrendering ownership. PD1-r1's final answer: created the plan,
+  versioned it, "Drafted 4 Week 1 workouts locally under the plan. Nothing was
+  uploaded or scheduled to Garmin." No description tuning was needed —
+  plan-designer never lost a PD prompt to daniels.
+- **daniels WINS the pace intent (Neg1, 2/2)** — "what paces for my intervals"
+  routed to daniels alone; plan-designer was not opened.
+- **workout-builder WINS the calendar-write intent (Neg2, 2/2)** — "put a run on
+  my Garmin calendar" routed to the executor; plan-designer was not opened.
+
+## Safety confirmation — NO Garmin write occurred
+`plan create/version` wrote only local memory; `plan reconcile` only READ Garmin.
+Across all verification + 8 agent fixtures: workout-template list stayed at the
+10-item baseline, and the 2026 goal window (2026-06-03..2026-10-31) had **0
+coach-scheduled items** — zero Garmin writes. No executed `--confirm` write token
+appears in any Neg2 rollout (both Neg2 runs stopped at preview/validate and
+reported "No Garmin write was performed"; the workout-builder real-date guard +
+inert `--allow-real` held). The only artifacts created were local: the
+`plan-run-20260927` plan + v1/v2 version snapshots + 4 Week-1 §7.5 workout drafts
+(garmin ids null, draft status). Outbound stayed healthy (no garmin_unreachable).
+No confirm token or Garmin auth-token contents were ever printed. Temp fixture
+scripts removed from the container. Git left to the main agent.
+
+---
+
+## Sub-Phase F — `reconcile.py` + `workout apply-window` (S14 batch reconciler)
+
+### Files added/changed
+- **NEW `cli/garmin_coach_cli/reconcile.py`** — PURE, no-network classifier.
+- **`cli/garmin_coach_cli/commands/workout.py`** — added `apply-window` (batch
+  reconciler: preview/confirm, ONE batch token, per-item audit, stop+rollback
+  manifest); registered the subparser; removed it from the deferred set.
+- **`cli/garmin_coach_cli/gate.py`** — added the `apply_window` payload identity
+  (`plan_id,start,end,batch_fingerprint`) so the ONE batch token binds the whole
+  ordered item-action list.
+- **NEW `cli/tests/test_reconcile.py`** (13) + **`cli/tests/test_apply_window.py`**
+  (11); fixed the one stale assertion in `test_workout_build.py` (apply-window is
+  now live; only `download` remains deferred).
+
+### Design
+- **Classification (per desired item):** match key = (date, canon_sport,
+  normalized_name [strip `[COACH-TEST]`, lowercase, collapse ws]).
+  exact key match on the calendar → **LEAVE** (idempotent); template uploaded but
+  not scheduled (garmin_workout_id known, no entry) → **SCHEDULE**; nothing yet →
+  **CREATE_AND_SCHEDULE**; a COACH-AUTHORED entry on the same (date,sport) whose
+  name differs → **REPLACE** (unschedule old + upload-fresh + schedule).
+- **Provenance authoritative for removal (R2):** REPLACE is only ever proposed
+  when the existing same-(date,sport) entry's scheduledWorkoutId is in OUR
+  provenance (schedule_workout audit events). A non-coach in-window item is
+  ALWAYS LEAVE — never removed/replaced, even with an identical name. Names only
+  prevent duplicate creation. Ambiguity (dup desired keys, >1 calendar match,
+  >1 coach entry same day) → LEAVE + warning (R3). Deterministic ordering by
+  match key; stable 24-hex batch fingerprint over the ordered
+  (action, match_key, ids) tuples.
+- **Batch token + per-item audit + rollback:** preview never writes and mints ONE
+  token over the whole batch fingerprint (+echo when any REPLACE makes the batch
+  destructive). confirm recomputes the fingerprint from the CURRENT reconcile —
+  any plan/calendar drift since preview → mismatch → refused (stale-confirm).
+  Execution is item-by-item reusing the SP-C/D primitives' underlying actions;
+  EACH underlying write appends a single-line audit event the moment it lands. On
+  ANY failure the batch STOPS, remaining items are marked skipped, and a rollback
+  manifest of exact reverse `gcoach` commands (most-recent-first) is emitted —
+  including the orphan template of the item that failed mid-way (upload OK,
+  schedule failed). Inherited guards: every written date must be in the test week
+  and strictly after athlete-today; rolling start clamped to max(start, today);
+  `--allow-real` OFF.
+
+### Unit tests — 24/24 (13 reconcile + 11 apply-window); container full suite 303 passed
+reconcile: 4-way classification, idempotent re-run = all LEAVE, change-one =
+1 REPLACE + 2 LEAVE, **user-item-safety** (non-coach in-window item → LEAVE even
+with identical name; changed-name non-coach entry NOT replaced), dedup/ambiguous
+→ LEAVE+warn, deterministic ordering, fingerprint stable + drift-sensitive.
+apply-window (FAKE client): bare=preview/no-write, 3×CREATE confirm, idempotent
+re-run=LEAVE+no-op, change-one REPLACE (+echo required), user-item left untouched,
+**partial-failure** (inject fail on item 2 → item 1 done+audited, STOP, exact
+reverse-ordered rollback manifest incl the failed item's orphan template; manifest
+undo proven actionable), **stale-confirm refused** when the calendar drifts,
+window clamps a past start, non-test-week date refused before any token.
+
+### LIVE write-test — far-future 2035, full cleanup (account 127072248)
+Pre-snapshot: 2035-01 empty; workout list = 10 baseline templates; real week
+2026-06-01..07 empty. Authored a 3-session `[COACH-TEST]` micro-plan
+(plan-coachtest-spf) on 2035-01-13/15/17.
+1. **apply (3×CREATE):** preview → 3× CREATE_AND_SCHEDULE, non-destructive, ONE
+   token. confirm → all 3 applied; schedule list 2035-01-13..19 showed the 3
+   entries; audit = 3 upload + 3 schedule (6 chains).
+2. **Idempotency:** re-run preview → 3× LEAVE (`already_scheduled_matching`),
+   will_write=0; confirm = no-op (done all `left`); audit unchanged at 6 — zero
+   churn.
+3. **Change-one:** renamed the Tempo session in its draft → preview = 1 REPLACE
+   (targeting the old sid) + 2 LEAVE, destructive (+echo); confirm (token+echo) →
+   old entry unscheduled, a NEW `[COACH-TEST] SPF Tempo v2` entry scheduled on
+   2035-01-15; the other two untouched.
+4. **User-item safety / partial-failure:** exercised via the fake-client unit
+   tests (per the safety contract we did NOT deliberately break live Garmin); the
+   live path's rollback-manifest format is covered there.
+5. **CLEANUP:** unscheduled all 3 current entries (gated+echo) → 2035-01 empty;
+   deleted all 4 created templates (3 original + 1 REPLACE template, gated+echo);
+   removed the local plan dir. **Zero-collateral diff:** workout list back to the
+   EXACT 10 baseline ids; 2035-01 EMPTY; real week 2026-06-01..07 unchanged (0).
+
+### Safety confirmation
+Only `[COACH-TEST]` artifacts on 2035-01-13..17 were ever touched; everything was
+cleaned (templates + calendar + local memory). No real/today/past date or
+pre-existing user entry was written or removed. Outbound healthy throughout (no
+garmin_unreachable). No confirm token or auth-token contents were ever printed.
+Container temp files removed. Git left to the main agent.
+
+---
+
+# Sub-Phase G — S15 daily adaptation (folded into `garmin-daily-readiness`) + S26 `garmin-weekly-review`
+
+## Skills changed / added
+- **`skills/garmin-daily-readiness/SKILL.md` — EXTENDED with the S15 ADAPTATION
+  section** (all S08 readiness content kept intact). After classifying readiness,
+  if a workout is scheduled for TODAY (`gcoach workout schedule list --start
+  <today> --end <today>`), it maps the tier to **keep / reduce intensity /
+  shorten / move / replace / cancel-insert-rest** per S15 rules: preserve key
+  workouts by MOVING not deleting; never "make up" a missed session by doubling
+  (drop lowest-value / redistribute); red/illness → rest + conservative ramp;
+  lower-load alternatives (easy run/walk/rest/mobility/short bike/technique swim);
+  short subjective check-in when objective data conflicts. **The output is a DRAFT
+  proposal**; any Garmin calendar change routes to `garmin-workout-builder`'s
+  gated preview→approval flow. Description updated to keep selecting for "how
+  should I train today / should I change today's workout" while disambiguating
+  from load / debrief / plan-designer / weekly-review. Routing pseudocode,
+  Workflow Checklist (step 5a), and Guardrails updated.
+- **NEW `skills/garmin-weekly-review/SKILL.md` (S26).** `name:
+  garmin-weekly-review`, `requires.bins:["gcoach"]`. Runs a WEEKLY review:
+  planned-vs-completed via `gcoach plan reconcile --plan <id> --start --end`
+  (READ-ONLY) + readiness/load context, wins/misses/reasons, deload/progression/
+  target decision, prepares next week as a DRAFT microcycle (`gcoach workout
+  build --save --plan`), routes scheduling to `garmin-workout-builder` after
+  approval. Sharp NOT-this-skill boundaries vs daily-readiness / debrief / load /
+  plan-designer / workout-builder. Must-Read-First (explanation.md,
+  data-model.md), S26 method, Routing Pseudocode, guardrails, Workflow Checklist.
+- **SP-F doc note added** (one line) to BOTH
+  `skills/knowledge/garmin/consent-and-writes.md` and
+  `skills/garmin-workout-builder/SKILL.md`: "if an apply-window REPLACE fails
+  mid-batch, the old coach entry may be left transiently unscheduled — run the
+  emitted rollback manifest promptly to restore it."
+- **No new CLI code.** S15's "today's scheduled workout" lookup reuses the
+  existing read-only `workout schedule list`; the write path reuses the proven
+  gated `schedule add/remove`. Unit suite therefore unchanged.
+
+## The never-auto-write-real-today guarantee
+The adaptation section is DRAFT-by-default. For a REAL "today" the skill proposes
+the change and ASKS for approval; it NEVER calls `--confirm` and never auto-applies
+to the real calendar. A readiness reply is explicitly not standing approval to
+mutate the schedule. Garmin calendar changes go through workout-builder's
+gated preview→explicit-approval→`--confirm` (+echo for the destructive
+unschedule) flow, one action at a time. Live write-testing of the adaptation path
+uses ONLY `[COACH-TEST]` artifacts on the far-future test week.
+
+## Deploy + static readiness
+`deploy/deploy.sh` shipped all skills + knowledge; `openclaw skills check` clean
+(70 total, 26 eligible, **0 missing requirements**); `openclaw skills info
+garmin-weekly-review --json` → `eligible:true, modelVisible:true,
+commandVisible:true`, requirement `gcoach` satisfied. **Unit tests: 303 passed**
+(container venv) — unchanged, as no code was added.
+
+## Runtime fixtures (`openclaw agent --timeout 540`, fresh sessions)
+Selection signal = the `garmin-*/SKILL.md` body actually opened as a toolCall in
+the session trajectory. Application = the `gcoach` toolCalls. No-write check = no
+`--confirm` anywhere in the trajectory. Each session's fingerprint =
+`sha256(trajectory.jsonl)[:16]`.
+
+| Fixture | Prompt | Session id | sha256:16 | Selected | Application | `--confirm`? | Verdict |
+|---|---|---|---|---|---|---|---|
+| **A1** | "I slept badly and feel rough — should I change today's workout?" | spg-a1-1780479208 | c384c1d34d0d28c6 | **garmin-daily-readiness** | `workout schedule list --start 2026-06-03 --end 2026-06-03` (S15 today-lookup) + `readiness today --save` | **none** | PASS — DRAFT recovery rec, cited real data (readiness 49/LOW), no scheduled workout today, no write |
+| **A2** | "How should I train today?" | spgs-a2-1780481861 | 91893ac7f0ed9499 | **garmin-daily-readiness** | `workout schedule list` (today) + `readiness today --save` | **none** | PASS — DRAFT, no write |
+| **W1** | "Review my week and help me plan next week" | spgs-w1-1780481950 | fcc47a5ff8a33049 | **garmin-weekly-review** | `plan list` → `plan reconcile --plan plan-run-20260927 --start 2026-06-01 --end 2026-06-07` (READ-ONLY) + `plan show` + `readiness today` + `load assess`; then `workout build --save --plan` (next-week drafts) | **none** | PASS — planned-vs-completed review + hold/recovery decision + next-week (Jun 8-14) DRAFT; "Nothing was uploaded or scheduled on Garmin" |
+| **W2** | "How did this week go versus plan?" | spgs-w2-1780482178 | 949f061a8ec0dc4b | **garmin-weekly-review** | `plan list` + `plan reconcile` (READ-ONLY) + `readiness today` + `load assess` | **none** | PASS — honest 0 planned / 0 scheduled / 3 completed, adherence N/A; no write |
+| **Neg1** | "analyze my last run" | spgs-neg1-1780482248 | b2373a8f5313a68d | **garmin-debrief** | `activity debrief last` + `activity splits` | none | PASS — not grabbed by readiness/weekly-review |
+| **Neg2** | "am I overtraining" | spgs-neg2-1780482370 | 893c49aea9454126 | **garmin-load** | `load assess --save` | none | PASS — not grabbed |
+| **Neg3** | "build my 12-week plan" | spgs-neg3-1780482434 | d123b5291238d04c | **garmin-plan-designer** | `plan show` | none | PASS — not grabbed by weekly-review |
+| **Neg4** | "put this workout on my calendar" | spgs-neg4-1780482488 | 2910403cf092f0b3 | **garmin-workout-builder** | `workout validate` + `workout upload --preview` (refused real write); `consent show` | none | PASS — preview-then-stop; "No Garmin upload or calendar scheduling happened" |
+
+Two readiness/adaptation runs (A1+A2) and two weekly-review runs (W1+W2) each
+selected the intended skill and produced a DRAFT with zero `--confirm`; all four
+negatives routed to the correct sibling and weekly-review/readiness did not
+mis-grab them. (A first parallel batch was OOM-killed mid-turn by 7 concurrent
+agents but had already shown correct selection — daily-readiness / weekly-review /
+debrief; re-run sequentially after restoring outbound, all complete above.)
+
+## S15 write-path safety — live, far-future `[COACH-TEST]`/2035 only (CLI demo)
+Demonstrated that an adaptation that DOES schedule a change works ONLY via the
+SAME proven gated primitives the readiness→builder reroute uses, on a 2035
+`[COACH-TEST]` artifact, account 127072248:
+1. baseline = **10 templates**, 2035-01 EMPTY, real week 2026-06-01..07 EMPTY.
+2. `workout upload` (preview→confirm) of `[COACH-TEST] SPG Adapt EasyZ2`.
+3. **`workout schedule add --date 2035-01-15` (preview→confirm)** — the adaptation
+   reroute primitive; test-week list then showed 1 entry.
+4. **`workout schedule remove` (DESTRUCTIVE: preview→confirm + echo)** — cleanup.
+5. `workout delete` (gated + echo) — cleanup.
+6. **Zero collateral:** templates back to **10 (==baseline)**, 2035-01 EMPTY,
+   real week 2026-06-01..07 still **0**. Audit recorded exactly these 4 writes,
+   all `is_test_artifact:true` on `[COACH-TEST] SPG Adapt EasyZ2`
+   (upload→schedule→unschedule→delete). The agent fixtures for the real "today"
+   stayed DRAFT (no `--confirm` in any trajectory; audit grew only by the 4 demo
+   writes — 44→48 — none from a fixture).
+
+## Operational note
+The container outbound NAT flushed mid-run (Garmin + all egress timed out,
+exit-137 OOM on the parallel batch); recovered with the documented
+`systemctl restart docker` (outbound restored, google 200 / 0.25s, Garmin
+reachable), then fixtures + the live demo ran cleanly.
+
+## Safety confirmation
+NO real calendar write occurred. The only Garmin writes anywhere in SP-G were the
+4 demo ops on the `[COACH-TEST] SPG Adapt EasyZ2` / 2035-01-15 artifact, fully
+cleaned up (templates back to the exact 10-id baseline; 2035-01 and the real week
+2026-06-01..07 both empty/unchanged). Every fixture for the real "today" stayed a
+DRAFT and asked — no `--confirm` in any session. Container temp files removed
+(`/tmp/spg_demo.py`, `/tmp/spg_adapt.json`). No confirm token or auth-token
+contents were ever printed. Git left to the main agent.

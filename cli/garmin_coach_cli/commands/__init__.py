@@ -15,7 +15,21 @@ the dispatch core.
 
 from __future__ import annotations
 
-from . import activity, auth, baseline, devices, goals, harvest, load, profile, readiness
+from . import (
+    activity,
+    audit,
+    auth,
+    baseline,
+    consent,
+    devices,
+    goals,
+    harvest,
+    load,
+    plan,
+    profile,
+    readiness,
+    workout,
+)
 
 # Ordered list of command-group registrars. Append new groups here.
 REGISTRARS = [
@@ -28,4 +42,8 @@ REGISTRARS = [
     devices.register,
     goals.register,
     baseline.register,
+    workout.register,
+    plan.register,
+    consent.register,
+    audit.register,
 ]

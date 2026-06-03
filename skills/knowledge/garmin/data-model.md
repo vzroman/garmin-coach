@@ -48,6 +48,9 @@ Rules for skills:
 | `device_capability.json` | Which metrics the device can produce | baseline |
 | `snapshots/<date>.json` (§7.4) | Daily harvested metric snapshot | harvest |
 | `load_state.json` (§7.7) | Rolling training-load state | load |
+| `plans/<id>/plan.json` (§7.3 Plan) | Periodized multi-week plan (versioned) | plan-designer |
+| `plans/<id>/versions/v<N>.json` | Plan version snapshots (S33) | plan-designer |
+| `plans/<id>/workouts/<awid>.json` (§7.5) | Workout drafts filed under the plan | workout-builder |
 | `debriefs/<id>.json` | Per-activity debrief | debrief |
 | `audit/<date>.jsonl` | Append-only action log | all |
 
@@ -210,6 +213,50 @@ the narrative debrief + adherence read are added by the garmin-debrief skill.
   "weather": {"...": "..."}, "gear": ["..."], "exercise_sets": null,
   "scheduled_workout": null,        // matched scheduled workout, or null (none in Phase 1)
   "scheduled_match_note": "no scheduled workout to compare on that date — analyzing execution only"
+}
+```
+
+### Periodized Plan — `plans/<id>/plan.json` (§7.3 Plan, owner: garmin-plan-designer)
+
+The versioned multi-week plan. `gcoach plan create --goal <id> --save` scaffolds
+the STRUCTURE (phase calendar, down weeks, rest days, weekly-target skeleton,
+guardrails, risk notes) deterministically; the **skill fills the coaching
+content** (concrete weekly volumes, quality counts, the microcycle). `plan
+version` snapshots into `versions/v<N>.json` and bumps `version`. NO Garmin
+writes — only local memory. §7.5 workout drafts live under `plans/<id>/workouts/`.
+
+```json
+{
+  "schema_version": 1, "produced_by": "garmin-plan-designer",
+  "produced_at": "2026-06-03T12:00:00Z", "confidence": "medium",
+  "data_availability": {"goal":"available","baseline":"unavailable"},
+  "plan_id": "plan-run-20260920",
+  "version": 1,
+  "goal_id": "goal-marathon-20260920",
+  "goal_ref": {"goal_id":"...","goal_type":"race","target_event":"Berlin Marathon",
+               "target_date":"2026-09-20","priority":"A","risk_tolerance":"moderate"},
+  "sport": "running",
+  "start": "2026-06-03", "end": "2026-09-20", "weeks": 15,
+  "days_per_week": 4, "rest_days_per_week": 3,
+  "periodization": {
+    "model": "linear", "down_week_every": 4, "taper_weeks": 2,
+    "phases": [
+      {"week": 1, "phase": "base", "start": "2026-06-03", "end": "2026-06-09",
+       "is_down_week": false, "focus": "aerobic base ...",
+       "weekly_target": {"volume_min": null, "volume_km": null,
+                         "long_session_min": null, "quality_sessions": null,
+                         "rest_days": 3, "intensity_note": null}}
+      // ... one entry per week; phase in base|build|peak|taper|race|recovery
+    ]
+  },
+  "weekly_targets": [ {"week":1,"phase":"base","is_down_week":false,
+                       "volume_min":null,"...":"..."} ],   // flat mirror the skill fills
+  "guardrails": {"min_rest_days": 1, "max_weekly_volume_jump_pct": 10,
+                 "back_to_back_quality_allowed": false, "notes": ["..."]},
+  "risk_notes": ["HIGH-RISK goal (marathon/ultra) ...", "no baseline on file ..."],
+  "workouts": [],            // inline §7.5 refs; drafts also under plans/<id>/workouts/
+  "adaptation_history": [],  // S15 appends approved adaptations
+  "action_level": "draft"    // NO Garmin write; scheduling is workout-builder's job
 }
 ```
 
