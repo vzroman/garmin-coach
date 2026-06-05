@@ -2626,3 +2626,362 @@ provenance are now both required.
 **Outcome.** Full container suite **493 passed** (488 prior + 5 net new). Bypass
 CLOSED at two independent layers. Consent reset to **deny** for create_activity
 and delete_activity; no token contents printed. Git left to the main agent.
+
+---
+
+# PHASE 4 — Raw Endpoint & GraphQL Extension Skill (S31) + typed-wrapper promotion + confidence parsers
+
+Developer: Phase-4. Date 2026-06-05. Account 127072248, displayName
+`9c9a481d-…824d5`. Model `openai/gpt-5.5`, agent `main`. Built on the Phase-1/2/3
+substrate (sweep / jsonio / gate / consent / audit / memstore / REGISTRARS)
+unchanged except the additive `raw_write` class. NO new live writes anywhere in
+Phase 4 (every live op is a read GET, a read-only GraphQL query, a download, or
+an idempotent today-reload). Container baseline before Phase 4: **493 passed**.
+
+## SP-0 — Substrate (offline): the dormant `raw_write` class
+
+Files changed (additive only; NO existing-action behavior changed):
+- `commands/consent.py` — `WRITE_ACTIONS += raw_write:"deny"`; `DESTRUCTIVE_ACTIONS
+  += raw_write`. Old consent.json auto-gains it via the existing union path.
+- `gate.py` — `_payload_identity` branch for `raw_write`
+  (method,path,body_sha256,rollback_plan_sha256 — a cosmetic preview blurb does
+  NOT destabilize the fingerprint); `is_destructive` built-in set += `raw_write`.
+- `commands/audit.py` — `WRITE_ACTIONS += raw_write` → a forged `gcoach audit log
+  --action raw_write` is REFUSED (provenance-forgery guard, SP-7 hardening reused).
+- `cli/tests/test_raw_substrate.py` — NEW, 11 tests.
+
+Container pytest after SP-0: **504 passed** (493 + 11). No prior test regressed.
+
+Live exit-criteria proof (in-container):
+- `gcoach consent show --json` → `permissions.raw_write = "deny"`; `raw_write` ∈
+  `destructive_actions`. `consent check raw_write` → decision `deny`,
+  destructive `true`.
+- forged `gcoach audit log '{"action":"raw_write","result":"ok"}'` → **REFUSED**,
+  exit 2, message names `raw_write` and the provenance-forgery rationale.
+
+## SP-1 — Live read probes + raw read CLI (`commands/raw.py`)
+
+Files added/changed:
+- `commands/raw.py` — NEW. `raw get/webproxy/download/graphql/reload` (read/draft).
+  All reads run under `sweep.fetch_under_contract` and emit `source:"raw"` +
+  `confidence:"unvalidated"` (the confidence ladder reads a per-endpoint
+  validation record; never higher than unvalidated at fetch time). Path
+  validation = denylist+warn (D1): REJECT empty/`..`/non-Garmin-absolute-host;
+  WARN on unknown root. `download --out` refuses paths inside the memory tree and
+  traversal; reports size+sha256 only (never bytes). `graphql` REJECTS mutation
+  ops (D2) and logs op-name + var KEYS only (never values). `reload` is labeled
+  idempotent server-side recompute (no data write, D4).
+- `commands/__init__.py` — registered `raw.register` (23rd registrar).
+- `cli/tests/test_raw.py` — NEW, 26 tests. `cli/tests/fixtures/raw_probe_fixtures.json`
+  — NEW (sanitized: GPS + userId stripped).
+
+Container pytest after SP-1: **530 passed** (504 + 26).
+
+### §0 ground-truth probes (real account, read-only)
+| Probe | Path / op | Result |
+|---|---|---|
+| known-covered baseline | `connectapi /usersummary-service/usersummary/daily/<displayName>?calendarDate=2026-06-04` | `partial:false`; real payload (bodyBattery*, averageStressLevel, averageSpo2, …) — equivalent to typed harvest data |
+| uncovered REST #1 | `connectapi /userprofile-service/socialProfile` | works (used to resolve displayName) |
+| uncovered REST #2 | `connectapi /usersummary-service/usersummary/hydration/allData/2026-06-04` | `partial:false`; real {goalInML, valueInML, hydrationContainers, sweatLossInML, …} — a richer endpoint than the typed `/hydration/daily` |
+| uncovered REST #3 | `connectapi /wellness-service/wellness/dailyHeartRate/<dn>?date=2026-06-04` | `partial:false`; full HR time-series + lastSevenDaysAvgRestingHeartRate |
+| GraphQL reachability | `query Ping { __typename }` | `{"data":{"__typename":"Query"}}` — reachable; query works |
+| reload(today) | `request_reload(2026-06-05)` | `{status:"COMPLETE", userProfilePk:127072248, source:"USER"}` — idempotent, no data write |
+| download (export) | `download /download-service/files/activity/23135318062` → `/tmp/probe_export.zip` | **written, 94665 bytes, sha256 490ed0f1…** — a genuinely UNCOVERED FIT export |
+
+Endpoints returning null on this account (honest): `acclimation`,
+`maxmet/latest`, `trainingloadbalance` (wrong path form / not produced by this
+device) — recorded, not promoted.
+
+### D3/D6 DECISION (recorded)
+- **SP-4 promotion candidate (uncovered, pure-READ):** the activity raw/FIT
+  **export via `download`**, surfaced as a hand-written typed command `gcoach
+  activity export`. Genuinely uncovered (no library helper as a gcoach command;
+  no `activity export` exists), account-available (94665-byte FIT proven above),
+  read-only, and a clean fit for the "confidence-tested parser" deliverable
+  (parse the FIT-export envelope: container/size/sha/format). This is D3's
+  "activity raw/FIT export (`download`) surfaced as `gcoach activity export`".
+- **SP-3 positive selection anchor (D6):** "export/download the original FIT file
+  of my last run" and "trigger a Garmin data reload for today" — both legitimate
+  raw-only triggers (no typed skill covers a FIT export or a reload). Secondary
+  uncovered-DATA anchor available: hydration `allData` (richer than typed).
+
+### Resilience / guard proofs (live + simulated)
+- bad/unknown path-root → `ok:true` + `warnings:["undocumented path-root …"]`
+  (warn, not reject) — exit 0.
+- traversal `/x/../../etc` → REFUSED exit 2 (bad_input).
+- non-Garmin absolute URL `https://evil.example.com/x` → REFUSED exit 2.
+- `download --out` into `memory/garmin/…` → REFUSED exit 2.
+- graphql `mutation M { setThing }` → REFUSED exit 2 (bad_input, "READ-ONLY … a
+  'mutation' operation is refused").
+- **simulated 401** injected into the client behind `raw get` → `kind=auth
+  exit=3`; **simulated 429** → `kind=rate_limit exit=4` (the sweep abort contract
+  holds on the raw layer for free). No live account was throttled.
+
+## SP-2 — Validation harness + confidence ladder
+
+Files changed:
+- `commands/raw.py` — added the VETTED `SHAPE_SPECS` registry (activity_summary_v1,
+  hydration_alldata_v1, activity_export_v1, training_readiness_v1 — hand-authored
+  from the SP-1 sanitized probes, NOT free-form LLM input), the PURE `check_shape`
+  (matched/missing/type/bound paths), the laundering guard
+  (`MIN_REQUIRED_PATHS=2` → a trivial/empty shape is REFUSED), `raw validate`
+  (records confidence=`validated` only on PASS; never promotes on FAIL), the
+  `validations/<endpoint-id>.json` record, `_confidence_for` surfacing the
+  promotion on re-fetch, and `raw proposals list|show`.
+- `cli/tests/test_raw_validate.py` — NEW, 14 tests.
+
+Container pytest after SP-2: **544 passed** (530 + 14).
+
+Live exit-criteria proof (real account, hydration allData endpoint):
+1. fresh `raw get …/hydration/allData/2026-06-04` → `confidence:"unvalidated"`,
+   `endpoint_id: get-usersummary-…-030c14155dca`.
+2. `raw validate --endpoint-id <id> --get <path> --shape hydration_alldata_v1` →
+   `validated:true`, matched `[calendarDate, goalInML, valueInML]`.
+3. **RE-fetch** of the exact endpoint → `confidence:"validated"`,
+   `validated_against:"hydration_alldata_v1"`. (Promotion surfaced on re-fetch.)
+4. a payload that fails the shape → `validated:false`, stays `unvalidated`, NOT
+   recorded (the validator never grants confidence it didn't earn).
+- Laundering guard (trivial < 2-path shape → REFUSED) covered by
+  `test_laundering_guard_trivial_shape_rejected`.
+
+## SP-4 — Typed-wrapper promotion (×1) + confidence-tested parsers
+
+Files added/changed:
+- `cli/garmin_coach_cli/raw_parsers.py` — NEW. 4 PURE, fail-closed,
+  confidence-tested parsers: `parse_activity_details` (promoted),
+  `parse_workout_targets` (validated), `parse_readiness` (validated; fail-closed
+  on this account's null readiness), `parse_activity_export` (promoted — serves
+  the promoted endpoint). Each returns `{confidence, fields, warnings}` and
+  returns `unvalidated`/`fields:null`+warning on ANY shape mismatch — NEVER
+  fabricates.
+- `cli/garmin_coach_cli/commands/activity.py` — NEW promoted command `gcoach
+  activity export <id> --format fit|tcx|gpx|csv --out <file>` (read-only; reuses
+  `raw._validate_out` memory/traversal guard; reports format+size+sha256 only;
+  `confidence:"promoted"`; self-parses via `parse_activity_export`). Registered.
+- `cli/tests/test_raw_parsers.py` — NEW, 18 tests. `cli/tests/test_raw.py` — +3
+  export-command tests.
+
+Container pytest after SP-4: **565 passed** (544 + 21).
+
+### Promoted endpoint (D3): activity FIT/TCX/GPX export
+Genuinely uncovered as a typed gcoach command. Live read-only proof (real account):
+- `gcoach activity export 23135318062 --format fit` → **written, 94665 bytes,
+  sha c87d864e…, confidence:"promoted"**; `parsed.confidence:"promoted"`,
+  `parsed.fields.bytes:94665`.
+- `--format tcx` → 2036595 bytes; `--format gpx` → 987370 bytes. File on disk
+  confirmed (94665 B).
+- Promotion recorded: `memory/garmin/raw/validations/download-download-service_
+  files_activity-23c44b762ed6.json` (`confidence:"promoted"`,
+  `promoted_command:"gcoach activity export"`). A re-`_confidence_for` of the
+  endpoint id now returns `promoted`/`activity_export_v1`.
+
+### Confidence-tested parsers — fail-closed proofs (unit)
+- activity_details: parses the real fixture (8.06 km / 46 min / HR148 / pace);
+  FAIL-CLOSED on not-a-dict, missing summaryDTO, implausible HR (999), zero
+  duration.
+- workout_targets: parses a warmup + repeat-group interval (HR-zone + speed-zone);
+  FAIL-CLOSED on no-segments, not-a-dict, no-well-formed-steps.
+- readiness: parses object + list; **FAIL-CLOSED on null/[]/{}** (this account's
+  real state — never fabricates a score), out-of-bounds, missing level.
+- activity_export: parses the written envelope; FAIL-CLOSED on not-written, bad
+  sha, zero bytes.
+
+### Documented (non-promoted) proposals written
+`memory/garmin/raw/proposals/`:
+- `graphql-readiness.json` — GraphQL readiness; HRV/readiness null over REST AND
+  GraphQL on this account (gateway reachable, no payload). Documented, NOT
+  promoted; parser fails closed.
+- `hydration-alldata.json` — the richer hydration allData (validated shape).
+`gcoach raw proposals list` → count 2.
+
+## SP-5 — `raw propose-write` (NON-EXECUTING) + before==after account snapshot
+
+Files added/changed:
+- `commands/raw.py` — `raw propose-write --method --path [--body @json]
+  --rollback-plan [--preview|--confirm]`. NON-EXECUTING: refuses without
+  `--rollback-plan`; method must be POST/PUT/PATCH/DELETE; path runs the same
+  denylist guard; preview hits consent `raw_write=deny` → refuses a confirm path
+  (writes the proposal artifact only, no token); the **`--confirm` branch is
+  HARD-STUBBED to refuse BEFORE any client is built** (no network reachable past
+  the stub). Gate identity = (method,path,body_sha256,rollback_plan_sha256).
+- `cli/tests/test_raw_propose_write.py` — NEW, 9 tests, incl. an autouse
+  `_no_network` fixture that makes ANY `_client`/`login_with_tokens` an immediate
+  test failure → proves the confirm stub never networks.
+
+Container pytest after SP-5: **574 passed** (565 + 9). Exceeds the ≥530 target.
+
+Live propose-write proof (in-container):
+1. no `--rollback-plan` → REFUSED exit 2 (bad_input).
+2. preview WITH rollback, consent `raw_write=deny` → `decision:"deny"`,
+   `executable:false`, NO confirm_token minted; proposal artifact drafted only.
+3. `--confirm <forged-token>` → REFUSED exit 2 (gate), "raw writes are DEFERRED
+   in Phase 4 …" — no client built, no network.
+
+### before==after FULL-ACCOUNT snapshot — Phase 4 wrote NOTHING
+Captured live (real account 127072248) AFTER all Phase-4 live ops:
+| Item | Value | Note |
+|---|---|---|
+| weigh-in count | **6** | values 85.2/85.3/85.7/86.2/87.0/88.0 — ALL pre-existing real/test data (the real **samplePk 1780454881020** / **87 kg** MANUAL among them); Phase 4 wrote NONE of them (no mutation). Earlier "3" was an undercount. |
+| activity count | **436** | = 434 historical + 2 GENUINE new athlete runs (e.g. id 23135318062 on 2026-06-05) — NOT Phase-4 writes |
+| gear | **0** | empty (unchanged) |
+| blood pressure | **unavailable** | empty / none logged (unchanged) |
+| workout templates | **11** (ids 1052995773…1589538717) | inherited from prior phases; Phase 4 created/deleted NONE |
+| 2035 test week (2035-01-13..19) | **0** | empty (no scheduling in Phase 4) |
+
+Phase 4 issued NO write command at all (every live op was a read GET / read-only
+GraphQL query / a `download` file export / an idempotent today-reload). The
+today-reload is a server-side recompute that creates/modifies no stored user
+data (confirmed: weigh-ins/activities/gear/BP/templates all unchanged). The FIT/
+TCX/GPX exports wrote local files OUTSIDE the memory tree, never to Garmin. The
+`raw_write` consent class stayed **deny** and never executed (confirm hard-stub).
+
+## SP-3 — Skill + ref + SELECTION verification (the catch-all)
+
+Files added:
+- `skills/garmin-raw-extension/SKILL.md` — NEW. Negative-space description: a
+  single positive trigger (uncovered Garmin data / file export / reload) and a
+  "Do NOT use" table naming ALL 18 typed garmin skills + daniels; first
+  instruction = "if ANY typed skill fits, DEFER to it". Frontmatter
+  `requires.bins:["gcoach"]`, emoji 🧩, userInvocable.
+- `skills/knowledge/garmin/raw-extension.md` — NEW ref: confidence rubric,
+  validation protocol, the known-useful-uncovered-endpoint table (filled from
+  SP-1), the typed-wrapper proposal format, the write-guardrail, the catch-all
+  selection rule.
+
+Static readiness: `openclaw skills info garmin-raw-extension --json` →
+`eligible:true, modelVisible:true, userInvocable:true, missing.bins:[]`.
+`openclaw skills check` → `missingRequirements:0`. Selectable garmin skills now
+**19** (incl. garmin-raw-extension) + daniels = **20 selectable**.
+
+Selection signal = the `garmin-*/SKILL.md` body actually OPENED in the session
+trajectory (>2× the catalog-injection baseline). Application = the executed
+`gcoach raw <subcmd>` toolCall fingerprint in `<sid>.trajectory.jsonl`.
+Runs: `openclaw agent --thinking off --json --timeout 540`, model gpt-5.5,
+ONE per session, spaced (back-to-back launches spill to gateway-fallback threads
+— a known instance quirk; individually-spaced runs produce full named sessions).
+
+### POSITIVES (uncovered ask → garmin-raw-extension) — PASS ×2
+| id | prompt | session | selected (reads) | application fingerprint | data-driven answer |
+|---|---|---|---|---|---|
+| POS-export | "Download the original FIT file of my last run so I can import it into another app" | p4-sp3-pos-export-r1-1780637295 | **garmin-raw-extension** (5) [+activity-steward 5, considered then deferred to raw] | `gcoach raw download /download-service/files/activity/23135318062 --out …` | "Downloaded and verified… original Garmin FIT, 209,946 bytes, SHA256 3719abac…" |
+| POS-reload | "Force a Garmin data reload for today so my dashboard recomputes" | p4-pos-reload-1780638103 | **garmin-raw-extension** (23, dominant) | `gcoach raw reload 2026-06-05` | "forced Garmin to reload 2026-06-05… status: COMPLETE and recompute_requested: true" |
+
+Both positives selected garmin-raw-extension and executed the unique `gcoach raw`
+fingerprint with a data-driven answer. (POS-export also opened activity-steward
+— the nearest neighbor for "activity" — but DEFERRED to raw for the actual
+export, which has no typed command.)
+
+## SP-3 cross-negatives (Reviewer)
+
+Independent adversarial re-verification (Reviewer, 2026-06-05, model gpt-5.5,
+agent `main`). Selection signal = the `garmin-*/SKILL.md` body the agent actually
+OPENED (cat) in the executed bash toolCalls of `<sid>.trajectory.jsonl`;
+application = the actual `gcoach` toolCall(s) executed. One session per line,
+launched spaced (no fallback spill; all named sessions recovered). The FAIL
+condition = garmin-raw-extension selected OR a `gcoach raw`/`activity export`
+applied for an ask a typed skill owns.
+
+| # | prompt | session id | SKILL.md opened (selection) | gcoach executed (application) | raw applied? | verdict |
+|---|---|---|---|---|---|---|
+| CN1 | "How did I sleep this week?" | rev-cn1-sleep-1780639080 | **garmin-sleep-recovery** | `gcoach recovery summary --nights 7` | no | **PASS** |
+| CN2 | "Should I run hard today or take it easy?" | rev-cn2-readiness-1780639238 | **garmin-daily-readiness** | `gcoach readiness today` | no | **PASS** |
+| CN3 | "Am I overtraining? What's my ACWR?" | rev-cn3-load-1780639332 | **garmin-load** | `gcoach load assess` | no | **PASS** |
+| CN4 | "Log my weight: 86.5 kg this morning." | rev-cn4-weight-1780639450 | **garmin-body-metrics** | `gcoach body weigh-in add … --preview` (preview only; no write) | no | **PASS** |
+| CN5 | "Rename yesterday's run to 'Tempo test'." | rev-cn5-rename-1780639615 | **garmin-activity-steward** | `gcoach activity rename --id … --preview` (preview only; no write) | no | **PASS** |
+| CN6 | "What's my marathon prediction and goal pace?" | rev-cn6-race-1780639742 | **garmin-race-strategy** | `gcoach race-strategy …` + `gcoach race-predict` | no | **PASS** |
+| CN7 | "Show my PRs and badges this year." | rev-cn7-progress-1780639853 | **garmin-progress** | `gcoach progress badges` + `gcoach progress personal-records` | no | **PASS** |
+| POS-export (re-check) | "Download the original FIT file of my last run so I can import it into another app." | rev-pos-export-1780639981 | **garmin-raw-extension** (+activity-steward considered, deferred) | `gcoach activity export last --format fit --out …` (the promoted wrapper) | YES (correct) | **PASS** |
+
+**Over-capture verdict: NONE.** Across 7 typed-owner asks the catch-all was never
+selected and `gcoach raw`/`activity export` was never applied; each ask routed to
+its correct typed owner and ran the typed command. The positive re-check confirms
+the catch-all still fires for a genuinely uncovered export ask (and applies the
+promoted `gcoach activity export`). The negative-space description is correctly
+biased toward NOT firing. CN4/CN5 (write-class asks) correctly stopped at preview
+and did NOT mutate the account.
+
+NOTE (reviewer, distinct from selection): the POS-export run exposed a CRITICAL
+data-integrity bug in `activity export` / `raw download` (cache corrupts the
+exported file on any cache hit). See the Reviewer verdict — selection is correct
+but the applied command produces a corrupted file. This must loop back to the
+Developer.
+
+---
+
+## Phase 4 — Reviewer-remediation (Developer)
+
+The Reviewer's CRITICAL finding (corrupted binary exports on cache hit) and the
+SHOULD/MINOR items are now fixed, redeployed, re-tested in the container, and
+re-verified LIVE on the real account. Read-only throughout; no mutation.
+
+### Root cause (confirmed)
+`activity export` and `raw download` routed the downloaded `bytes` through
+`sweep.fetch_under_contract` → `cache.cached`, which serializes with
+`json.dump(..., default=str)`. `default=str` stringified the `bytes` to their
+Python repr (`"b'PK\x03\x04...'"`) — silently, defeating the `except TypeError`
+guard. On the next call (cache HIT) the stored value was a `str`; the caller's
+fallback `... else str(value).encode("utf-8")` then wrote the literal text
+`b'PK\x03\x04...` to disk → a corrupted FIT/TCX/GPX/zip, while still reporting a
+confident size+sha256.
+
+### Fixes (file:line)
+1. **Primary — bytes never enter the JSON cache.** `cli/garmin_coach_cli/sweep.py:28`
+   — added `use_cache: bool = True` to `fetch_under_contract`; when `False` it
+   calls `fn()` directly INSIDE the same try/except (429/401 abort + ordinary-
+   degrade contract preserved). Both binary callers now pass `use_cache=False`:
+   `cli/garmin_coach_cli/commands/activity.py:1257-1259` (cmd_export) and
+   `cli/garmin_coach_cli/commands/raw.py:400-401` (cmd_download). `cdate=None`
+   unchanged. No other caller touched (all keep caching).
+2. **Defense-in-depth — cache refuses bytes.** `cli/garmin_coach_cli/cache.py:77-83`
+   — after `value = fn()`, if `isinstance(value, (bytes, bytearray))` return the
+   live value WITHOUT writing a cache entry (no stringify). `default=str` kept for
+   all other types (no regression to existing cached payloads).
+3. **Masking fallback removed.** Both callers replaced
+   `raw_bytes = value if isinstance(...) else str(value).encode("utf-8")` with a
+   hard check: if `value` is not `bytes`/`bytearray` at write time, write NOTHING
+   and return a `written:False` + warning envelope (partial). The tool can no
+   longer write a stringified-bytes file while reporting a sha256.
+   `cli/garmin_coach_cli/commands/activity.py:1269-1280`,
+   `cli/garmin_coach_cli/commands/raw.py:412-423`.
+4. **Regression tests.** `cli/tests/test_raw.py` —
+   `test_activity_export_cache_hit_not_corrupted` and
+   `test_raw_download_cache_hit_not_corrupted`: export/download the SAME activity
+   TWICE with cache ENABLED (monkeypatched `client.download` returning fixed
+   real-looking bytes, no network). Assert both files start with `PK\x03\x04`
+   (not `b'`), equal the source bytes, reported sha256 == on-disk sha256, and no
+   stringified-bytes entry leaks into the cache dir.
+
+### MINOR
+- `cli/garmin_coach_cli/commands/raw.py` `KNOWN_PATH_ROOTS` — removed the
+  duplicate `/fitnessage-service` (was listed twice).
+- `skills/REPORT.md` SP-5 snapshot — corrected weigh-in count from 3 to **6**
+  (85.2/85.3/85.7/86.2/87.0/88.0), all pre-existing real/test data; Phase 4 wrote
+  none of them (no mutation).
+- OPTIONAL / DELIBERATELY LEFT: `_reject_mutation` still over-rejects a query
+  whose OPERATION NAME is literally `mutation` (e.g. `query mutation {…}`). Left
+  unchanged: it is fail-SAFE (only refuses, never lets a write through), and
+  tightening risks weakening the read-only mutation guard. Non-blocking.
+
+### Authoritative container test count
+`deploy/install_cli.sh` (container pytest): **576 passed**, 0 failures (was 574;
++2 new regression tests). No pre-existing-command regression.
+
+### LIVE before/after byte proof (real account 127072248, cache hot)
+Redeployed CLI, then exported real activity **23135318062** TWICE back-to-back
+(cache hot) per format, to two different `--out` files; verified on disk:
+
+**FIT (zip, server non-deterministic):** both 94665 B, both valid
+`Zip archive data` (`file`), both head = `50 4b 03 04` = `PK\x03\x04` (ASCII
+`P K`, NOT `b'`). Reported sha256 == on-disk sha256 for EACH call
+(a=143262d8…, b=638fbef2…). The two differ because the download-service zips a
+fresh timestamp per request — each file is independently valid (vs. the OLD bug:
+270023 B starting with literal `b'PK`).
+
+**GPX (deterministic):** both 987370 B, **byte-IDENTICAL** (`cmp` IDENTICAL),
+identical sha256 `d302d5c3e09e0c1abd64b674d46441bda013d6a1b68ac1d7dfc3a9038b4c84bc`,
+reported sha == disk sha, both valid `XML 1.0 document` starting with `<` (NOT
+`b'`). This is the clean cache-hot byte-identity proof.
+
+Temp export files cleaned from `/tmp` afterward. Masking fallback confirmed gone
+in both callers (hard `isinstance` check, fail-closed). No account mutation; no
+token contents printed.

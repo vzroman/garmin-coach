@@ -76,6 +76,13 @@ def cached(
 
     value = fn()
 
+    # Defense-in-depth: never store raw bytes in the JSON cache. json.dump with
+    # default=str would silently stringify them to their Python repr
+    # (b'PK\x03\x04...'), and a later cache HIT would hand that string back —
+    # corrupting binary downloads. Skip caching such values entirely.
+    if isinstance(value, (bytes, bytearray)):
+        return value
+
     try:
         cdir.mkdir(parents=True, exist_ok=True)
         entry = {

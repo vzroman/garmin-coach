@@ -35,6 +35,7 @@ from . import (
     profile,
     progress,
     race,
+    raw,
     readiness,
     recovery,
     workout,
@@ -64,4 +65,5 @@ REGISTRARS = [
     alerts.register,
     consent.register,
     audit.register,
+    raw.register,
 ]

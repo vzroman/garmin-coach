@@ -69,6 +69,13 @@ WRITE_ACTIONS = {
     "delete_blood_pressure": "deny",
     # File import (archive).
     "import_file": "deny",
+    # --- Phase 4 raw-endpoint write (S31, SP-0) ------------------------- #
+    # An arbitrary undocumented raw write (raw propose-write). Default DENY and
+    # DESTRUCTIVE: an arbitrary endpoint has no safe synthetic-marker convention
+    # and no known rollback surface, so it is never auto-permitted. In Phase 4 the
+    # confirm branch is additionally HARD-STUBBED to never execute (designed, not
+    # executed); this consent class is the dormant policy hook for that surface.
+    "raw_write": "deny",
 }
 
 # Actions that are inherently destructive (irreversible or removes an existing
@@ -77,6 +84,9 @@ DESTRUCTIVE_ACTIONS = [
     "unschedule_workout", "delete_workout",
     # Phase 3 destructive writes (SP-0).
     "delete_activity", "delete_weigh_in", "delete_blood_pressure", "remove_gear",
+    # Phase 4 raw write (S31) — an arbitrary undocumented write is treated as
+    # destructive (irreversible-by-default; always needs per-action approval+echo).
+    "raw_write",
 ]
 
 

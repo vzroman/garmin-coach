@@ -1214,6 +1214,91 @@ def cmd_accessor(args: Any) -> dict[str, Any]:
     )
 
 
+# ----------------------- PROMOTED typed wrapper (Phase 4 SP-4) ----------- #
+# The genuinely-uncovered FIT/TCX/GPX activity EXPORT (download), promoted from
+# `gcoach raw download` into a hand-written, unit-tested typed command labeled
+# `confidence:"promoted"`. Read-only: it GETs the original-format file via the
+# download-service paths and writes the bytes to --out (OUTSIDE the memory tree),
+# reporting size + sha256 only. Parsed by raw_parsers.parse_activity_export.
+
+_EXPORT_PATHS = {
+    "fit": "/download-service/files/activity",       # ORIGINAL (zip of the FIT)
+    "tcx": "/download-service/export/tcx/activity",
+    "gpx": "/download-service/export/gpx/activity",
+    "csv": "/download-service/export/csv/activity",
+}
+
+
+def cmd_export(args: Any) -> dict[str, Any]:
+    """gcoach activity export <id> --format fit|tcx|gpx|csv --out <file>.
+
+    PROMOTED typed wrapper over the uncovered download-service export (Phase 4).
+    Read-only. --out MUST be OUTSIDE memory/garmin (refuse traversal / memory
+    tree). The envelope reports format + size + sha256 only (never the bytes) and
+    is labeled `confidence:"promoted"`.
+    """
+    from .. import raw_parsers
+    from . import raw as raw_cmd
+
+    fmt = (getattr(args, "format", None) or "fit").lower()
+    if fmt not in _EXPORT_PATHS:
+        raise errors.BadInputError(f"--format must be one of {sorted(_EXPORT_PATHS)}; got '{fmt}'")
+    out = getattr(args, "out", None)
+    if not out:
+        raise errors.BadInputError("activity export requires --out <file> (outside memory/garmin)")
+    out_path = raw_cmd._validate_out(out)  # reuse the proven memory/traversal guard
+
+    client = _client(args)
+    aid, _, warnings = _resolve_activity_id(args, client)
+    if aid is None:
+        return success_envelope("activity export", args.account, None,
+                                params={"id": getattr(args, "id", None)}, warnings=warnings, partial=True)
+    path = f"{_EXPORT_PATHS[fmt]}/{aid}"
+    value, err = sweep.fetch_under_contract(
+        args.account, f"activity.export.{fmt}", (aid,), lambda: client.download(path),
+        cdate=None, use_cache=False)
+    if err is not None:
+        warnings.append(f"export failed for activity {aid} ({err}); nothing written")
+        return success_envelope("activity export", args.account,
+                                {"activity_id": aid, "format": fmt, "written": False, "confidence": "promoted"},
+                                params={"id": aid, "format": fmt}, warnings=warnings, partial=True)
+    if value in (None, b"", ""):
+        warnings.append(f"export returned no bytes for activity {aid}; nothing written")
+        return success_envelope("activity export", args.account,
+                                {"activity_id": aid, "format": fmt, "written": False, "confidence": "promoted"},
+                                params={"id": aid, "format": fmt}, warnings=warnings, partial=True)
+    # Hard check: only real bytes get written. Never stringify a non-bytes value
+    # and write that — that produced corrupted FIT/TCX/GPX/zip files while
+    # confidently reporting a sha256. Fail closed instead.
+    if not isinstance(value, (bytes, bytearray)):
+        warnings.append(
+            f"export for activity {aid} returned non-bytes ({type(value).__name__}); nothing written")
+        return success_envelope("activity export", args.account,
+                                {"activity_id": aid, "format": fmt, "written": False, "confidence": "promoted"},
+                                params={"id": aid, "format": fmt}, warnings=warnings, partial=True)
+    raw_bytes = bytes(value)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(raw_bytes)
+    envelope_data = {
+        "activity_id": aid, "format": fmt, "written": True,
+        "bytes": len(raw_bytes), "sha256": _sha256_bytes(raw_bytes),
+        "out": str(out_path),
+        "source_endpoint": path, "confidence": "promoted",
+        "note": "promoted typed wrapper over the download-service export; size+sha256 only",
+    }
+    # Self-parse with the confidence-tested parser (fail-closed proof).
+    parsed = raw_parsers.parse_activity_export(envelope_data)
+    envelope_data["parsed"] = parsed
+    return success_envelope("activity export", args.account, envelope_data,
+                            params={"id": aid, "format": fmt, "out": str(out_path)},
+                            warnings=warnings, partial=False)
+
+
+def _sha256_bytes(b: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(b).hexdigest()
+
+
 def cmd_debrief(args: Any) -> dict[str, Any]:
     client = _client(args)
     aid, last_summary, warnings = _resolve_activity_id(args, client)
@@ -1356,6 +1441,13 @@ def register(subparsers: Any, common: Any = None) -> dict[str, Any]:
     p_deb.add_argument("--save", action="store_true", help="Write memory/garmin/debriefs/<id>.json")
     p_deb.set_defaults(_handler=cmd_debrief)
 
+    # --- PROMOTED typed wrapper (Phase 4 SP-4): FIT/TCX/GPX export --- #
+    p_ex = sub.add_parser("export", help="Export the original FIT/TCX/GPX file of an activity (READ, promoted)", parents=parents)
+    p_ex.add_argument("id", nargs="?", default="last", help="activity id or 'last' (default: last)")
+    p_ex.add_argument("--format", default="fit", help="fit | tcx | gpx | csv (default fit)")
+    p_ex.add_argument("--out", required=True, help="output file OUTSIDE memory/garmin")
+    p_ex.set_defaults(_handler=cmd_export)
+
     # --- SP-7 reads: list / count / by-date / fordate / types --- #
     p_ls = sub.add_parser("list", help="Recent activities + id fingerprint (READ)", parents=parents)
     p_ls.add_argument("--limit", type=int, default=20, help="how many recent activities")
@@ -1441,8 +1533,8 @@ def _dispatch_activity(args: Any) -> dict[str, Any]:
         raise errors.BadInputError(
             "activity requires a subcommand: last | get | details | splits | "
             "typed-splits | split-summaries | weather | hr-zones | power-zones | "
-            "exercise-sets | gear | debrief | list | count | by-date | fordate | "
-            "types | create-manual | rename | retype | delete"
+            "exercise-sets | gear | debrief | export | list | count | by-date | "
+            "fordate | types | create-manual | rename | retype | delete"
         )
     return handler(args)
 

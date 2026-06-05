@@ -190,6 +190,19 @@ def _payload_identity(action_type: str, payload: dict[str, Any]) -> dict[str, An
         return {"activity_id": p.get("activity_id"), "resolved_name": p.get("resolved_name")}
     if action_type == "import_file":
         return {"filename": p.get("filename"), "sha256": p.get("sha256")}
+    # --- Phase 4 raw write (S31, SP-0) --------------------------------- #
+    # An arbitrary undocumented raw write. Identity = the exact HTTP method+path,
+    # a sha256 of the request body, AND a sha256 of the user-supplied rollback
+    # plan, so the user can only ever confirm the EXACT method/path/body/rollback
+    # they were shown. (In Phase 4 this never executes — the confirm branch is
+    # hard-stubbed — but the identity is well-formed for the dormant surface.)
+    if action_type == "raw_write":
+        return {
+            "method": p.get("method"),
+            "path": p.get("path"),
+            "body_sha256": p.get("body_sha256"),
+            "rollback_plan_sha256": p.get("rollback_plan_sha256"),
+        }
     # Generic fallback: canonicalize the whole payload.
     return dict(p)
 
@@ -316,6 +329,8 @@ def is_destructive(action_type: str, consent: dict[str, Any] | None) -> bool:
         "unschedule_workout", "delete_workout",
         # Phase 3 destructive writes (SP-0).
         "delete_activity", "delete_weigh_in", "delete_blood_pressure", "remove_gear",
+        # Phase 4 raw write (S31) — arbitrary undocumented write is destructive.
+        "raw_write",
     }
     listed = set((consent or {}).get("destructive_actions") or [])
     return action_type in (builtin | listed)

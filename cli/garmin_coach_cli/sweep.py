@@ -31,6 +31,7 @@ def fetch_under_contract(
     args_tuple: tuple,
     fn: Callable[[], Any],
     cdate: str | None,
+    use_cache: bool = True,
 ) -> tuple[Any, str | None]:
     """Run one getter under cache + the abort/degrade contract.
 
@@ -38,9 +39,16 @@ def fetch_under_contract(
     exception class name) if the fetch failed for an ORDINARY reason. A 429/401
     is re-raised (as the mapped RateLimitError/AuthError) so the whole sweep
     aborts with the right exit code.
+
+    `use_cache=False` skips the JSON cache entirely and calls `fn()` directly
+    (still inside the same abort/degrade contract). Binary downloads MUST set
+    this: raw `bytes` are not JSON-serializable and the cache would corrupt them.
     """
     try:
-        value = cache.cached(account, key, args_tuple, fn, cdate=cdate)
+        if use_cache:
+            value = cache.cached(account, key, args_tuple, fn, cdate=cdate)
+        else:
+            value = fn()
         return value, None
     except Exception as exc:  # noqa: BLE001 - per-signal isolation (S32)
         mapped = errors.map_library_exception(exc)

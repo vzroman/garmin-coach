@@ -1,0 +1,99 @@
+{
+  "activity_summary": {
+    "activityId": 23135318062,
+    "activityName": "Running",
+    "summaryDTO": {
+      "startTimeLocal": "2026-06-05T08:41:49.0",
+      "startTimeGMT": "2026-06-05T03:41:49.0",
+      "distance": 8062.11,
+      "duration": 2758.47,
+      "movingDuration": 2740.0,
+      "elapsedDuration": 2758.47,
+      "elevationGain": 66.01,
+      "elevationLoss": 64.96,
+      "maxElevation": 921.8,
+      "minElevation": 863.8,
+      "avgElevation": 895.39,
+      "averageSpeed": 2.9230000972747803,
+      "averageMovingSpeed": 2.942375862511405,
+      "maxSpeed": 4.320000171661377,
+      "calories": 687.0,
+      "bmrCalories": 70.0,
+      "averageHR": 148.0,
+      "maxHR": 167.0,
+      "minHR": 90.0,
+      "averageRunCadence": 174.765625,
+      "maxRunCadence": 205.0,
+      "averagePower": 354.0,
+      "maxPower": 574.0,
+      "minPower": 0.0,
+      "normalizedPower": 373.0,
+      "totalWork": 232.93444900024346,
+      "groundContactTime": 246.3000030517578,
+      "strideLength": 101.94000244140625,
+      "verticalOscillation": 7.530000305175782,
+      "trainingEffect": 3.799999952316284,
+      "anaerobicTrainingEffect": 0.0,
+      "aerobicTrainingEffectMessage": "IMPROVING_LACTATE_THRESHOLD_12",
+      "anaerobicTrainingEffectMessage": "NO_ANAEROBIC_BENEFIT_0",
+      "verticalRatio": 7.579999923706055,
+      "maxVerticalSpeed": 0.40002441406250006,
+      "waterEstimated": 766.0,
+      "minRespirationRate": 18.760000228881836,
+      "maxRespirationRate": 40.65999984741211,
+      "avgRespirationRate": 33.810001373291016,
+      "trainingEffectLabel": "LACTATE_THRESHOLD",
+      "activityTrainingLoad": 145.66258239746094,
+      "minActivityLapDuration": 2758.47,
+      "moderateIntensityMinutes": 5,
+      "vigorousIntensityMinutes": 40,
+      "steps": 8078,
+      "beginPotentialStamina": 99.0,
+      "endPotentialStamina": 72.0,
+      "minAvailableStamina": 72.0,
+      "avgGradeAdjustedSpeed": 2.9549999237060547,
+      "differenceBodyBattery": -11
+    },
+    "activityTypeDTO": {
+      "typeId": 1,
+      "typeKey": "running",
+      "parentTypeId": 17,
+      "isHidden": false,
+      "restricted": false,
+      "trimmable": true
+    },
+    "eventTypeDTO": {
+      "typeId": 9,
+      "typeKey": "uncategorized",
+      "sortOrder": 10
+    }
+  },
+  "hydration_allData": {
+    "calendarDate": "2026-06-04",
+    "lastEntryTimestampLocal": "2026-06-04T17:00:43.0",
+    "valueInML": 0.0,
+    "goalInML": 2849.056,
+    "baseGoalInML": 2839.056,
+    "sweatLossInML": 10.0,
+    "activityIntakeInML": 0.0,
+    "hydrationMeasurementUnit": "cup",
+    "hydrationContainers": [
+      {
+        "name": null,
+        "volume": 207,
+        "unit": "milliliter"
+      },
+      {
+        "name": null,
+        "volume": 2,
+        "unit": "cup"
+      },
+      {
+        "name": null,
+        "volume": 3,
+        "unit": "cup"
+      }
+    ],
+    "hydrationAutoGoalEnabled": true
+  }
+}

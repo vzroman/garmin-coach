@@ -57,6 +57,10 @@ WRITE_ACTIONS = {
     "attach_gear", "remove_gear", "set_gear_default",
     "add_hydration", "add_weigh_in", "delete_weigh_in", "add_body_composition",
     "add_blood_pressure", "delete_blood_pressure", "import_file",
+    # Phase 4 raw write (S31, SP-0). A forged `gcoach audit log --action raw_write`
+    # is REFUSED — raw-write provenance is recorded only by the gated write path
+    # itself (which in Phase 4 is hard-stubbed and never lands).
+    "raw_write",
 }
 
 
