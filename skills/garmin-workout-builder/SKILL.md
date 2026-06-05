@@ -20,7 +20,7 @@ Read these before doing anything that changes the user's Garmin account:
 - `/home/node/.openclaw/workspace/knowledge/garmin/workout-payloads.md` — the
   typed-vs-raw payload model, step/target builders, sport quirks (swimming
   sportTypeId=4; multisport/fitness → raw), deterministic naming + the
-  `[COACH-TEST]` test prefix, and the validation rules.
+  optional `[COACH-TEST]` tag (only for synthetic test builds), and the validation rules.
 - `/home/node/.openclaw/workspace/knowledge/garmin/consent-and-writes.md` — the
   consent matrix and the MANDATORY preview→confirm(+echo) gate flow.
 - `/home/node/.openclaw/workspace/knowledge/garmin/audit-and-reproducibility.md`
@@ -121,12 +121,13 @@ gcoach workout upload --spec /tmp/easy40.json --preview
 gcoach workout upload --spec /tmp/easy40.json --confirm <TOKEN>   # -> data.workoutId
 
 # 3) Schedule it on a date (non-destructive; preview -> QUOTE -> confirm)
-gcoach workout schedule add --workout-id <ID> --date 2035-01-15 --preview
-gcoach workout schedule add --workout-id <ID> --date 2035-01-15 --confirm <TOKEN>
+gcoach workout schedule add --workout-id <ID> --date <YYYY-MM-DD> --preview
+gcoach workout schedule add --workout-id <ID> --date <YYYY-MM-DD> --confirm <TOKEN>
 # -> data.scheduledWorkoutId  (the CALENDAR-ENTRY id — different from workoutId)
+# date is the REAL target date (today or future); past dates are refused.
 
 # 4) See what is scheduled in a window (read-only; cross-month is merged)
-gcoach workout schedule list --start 2035-01-13 --end 2035-01-19
+gcoach workout schedule list --start <YYYY-MM-DD> --end <YYYY-MM-DD>
 
 # 5) Remove a coach-scheduled entry (DESTRUCTIVE; preview -> QUOTE+echo -> confirm)
 gcoach workout schedule remove --scheduled-id <SCHEDULED_ID> --preview
@@ -143,7 +144,7 @@ Example cycling FTP spec (`ftp_4x5.json`) — Z4 watts come from `multisport ftp
 (FTP 216 W → Z4 197-227 W):
 
 ```json
-{ "sport": "cycling", "name": "FTP 4x5min @ Z4", "is_test_artifact": true,
+{ "sport": "cycling", "name": "FTP 4x5min @ Z4",
   "steps": [
     {"type":"warmup","end":{"type":"time","value":600},"target":{"type":"power.zone","low":121,"high":162}},
     {"type":"repeat","iterations":4,"children":[
@@ -156,7 +157,7 @@ Example strength circuit (`strength_a.json`) — modeled as `fitness_equipment`
 timed work/rest (no rehab; complementary load):
 
 ```json
-{ "sport": "fitness_equipment", "name": "Strength A - lower body", "is_test_artifact": true,
+{ "sport": "fitness_equipment", "name": "Strength A - lower body",
   "steps": [
     {"type":"warmup","end":{"type":"time","value":300},"target":{"type":"no.target"}},
     {"type":"repeat","iterations":3,"children":[
@@ -166,11 +167,12 @@ timed work/rest (no rehab; complementary load):
 ```
 
 Example intent spec (`easy40.json`) — the skill reads athlete zones (LT HR/pace,
-FTP) and fills concrete target numbers; `is_test_artifact:true` prefixes the
-name with `[COACH-TEST]` and is REQUIRED while write-testing:
+FTP) and fills concrete target numbers. Use a real workout name; the optional
+`is_test_artifact:true` only tags a synthetic test build with a `[COACH-TEST]`
+name prefix (not required for production writes):
 
 ```json
-{ "sport": "running", "name": "Easy 40min", "is_test_artifact": true,
+{ "sport": "running", "name": "Easy 40min",
   "steps": [
     {"type":"warmup","end":{"type":"time","value":300},"target":{"type":"heart.rate.zone","zone":2}},
     {"type":"interval","end":{"type":"time","value":2100},"target":{"type":"heart.rate.zone","zone":2}},
@@ -265,11 +267,10 @@ multi-week block / program my whole week", that is `garmin-plan-designer`
 - **NEVER auto-confirm.** Never run `--confirm` (or `--echo`) without explicit
   per-action user approval in between. A bare write defaults to preview by
   design — rely on that, never try to force a write.
-- **Never schedule on today or a past date**, and never on a real user date
-  while write-testing — scheduling is constrained to the configured far-future
-  test week (`GCOACH_TEST_WEEK`, default 2035-01-13..19); the CLI refuses
-  otherwise. Only `[COACH-TEST]`-prefixed artifacts are created/scheduled in
-  this phase.
+- **Never schedule on a past date.** Scheduling TODAY or any FUTURE date is
+  allowed (production); the CLI refuses only a strictly-past date. Build the
+  REAL workout, PREVIEW the upload/schedule, QUOTE the exact name/date/sport/
+  target to the user, and only on explicit approval run `--confirm`.
 - **R1 — do not confuse the two IDs.** `schedule add`/`upload` deal with the
   template `workoutId`; `schedule remove` takes the calendar-entry
   `scheduledWorkoutId`; `workout delete` takes the `workoutId`. The remove
@@ -278,7 +279,7 @@ multi-week block / program my whole week", that is `garmin-plan-designer`
   guard refuses today/past dates and any entry the coach did not create
   (provenance via the audit log). Never route around a refusal — surface it.
 - **Deterministic naming.** Reuse the CLI's naming (e.g. `W06 Tue - 4x800m
-  Threshold`); test artifacts carry the `[COACH-TEST]` prefix.
+  Threshold`) with real workout names.
 - **Never print or store confirm tokens or Garmin auth tokens.** Treat the
   confirm token as opaque; quote only the human-readable summary + echo code.
 - Every successful write is audited automatically; if an expected audit event is

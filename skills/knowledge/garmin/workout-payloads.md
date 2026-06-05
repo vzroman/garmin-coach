@@ -134,11 +134,11 @@ workoutSegments=[]).to_dict()`.
 
 Names are deterministic and human-readable, e.g.
 `W06 Tue - 4x800m Threshold`. If the spec omits `name`, the compiler
-auto-names `"<sport> - <n> steps"` and warns. When `is_test_artifact: true`,
-the name is prefixed `[COACH-TEST]` (the safe write-testing convention; the
-`[COACH-TEST]` artifacts live in a far-future test week and are always cleaned
-up — see PLAN-PHASE2 §3). Garmin's name length limit is **80 chars** (lint
-rejects longer).
+auto-names `"<sport> - <n> steps"` and warns. Use real workout names in
+production. The optional `is_test_artifact: true` only TAGS a synthetic test
+build by prefixing the name with `[COACH-TEST]` (a convenience for a readiness
+probe you intend to clean up); it is NOT required for, and does not gate, real
+writes. Garmin's name length limit is **80 chars** (lint rejects longer).
 
 ## 6. Validation rules (`gcoach workout validate`)
 

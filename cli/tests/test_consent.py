@@ -166,10 +166,18 @@ PHASE3_DESTRUCTIVE = [
 ]
 
 
-def test_phase3_actions_deny_by_default():
+def test_phase3_actions_ask_by_default():
+    """PRODUCTION: every fine-grained coach write action defaults to `ask`
+    (preview->confirm; never silent)."""
     perms = C.cmd_show(_args())["data"]["permissions"]
     for action in PHASE3_WRITE_ACTIONS:
-        assert perms.get(action) == "deny", action
+        assert perms.get(action) == "ask", action
+
+
+def test_raw_write_still_deny_by_default():
+    """raw_write stays DENY (Phase-4 design; never auto-permitted)."""
+    perms = C.cmd_show(_args())["data"]["permissions"]
+    assert perms.get("raw_write") == "deny"
 
 
 def test_phase3_destructive_actions_listed():
@@ -205,12 +213,17 @@ def test_phase3_destructive_set_ask_then_check_requires_echo():
         assert d["requires_echo"] is True, action
 
 
-def test_phase3_deny_by_default_blocks_check():
-    """Without an explicit set, every new action is denied at check time."""
+def test_phase3_ask_by_default_at_check():
+    """PRODUCTION: without an explicit set, every coach write action resolves to
+    `ask` at check time (requires a confirm token; never silent). raw_write
+    stays deny."""
     for action in PHASE3_WRITE_ACTIONS:
         d = C.cmd_check(_args(action=action, at=None))["data"]
-        assert d["decision"] == "deny", action
-        assert d["requires_confirm"] is False, action
+        assert d["decision"] == "ask", action
+        assert d["requires_confirm"] is True, action
+    draw = C.cmd_check(_args(action="raw_write", at=None))["data"]
+    assert draw["decision"] == "deny"
+    assert draw["requires_confirm"] is False
 
 
 def test_phase3_legacy_destructive_list_gains_new_builtins():

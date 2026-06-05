@@ -190,18 +190,20 @@ def test_add_bare_defaults_to_preview_no_write(fake):
     assert not any(c[0] == "add_weigh_in" for c in fake.calls)
 
 
-def test_add_synthetic_guard_refuses_real_weight(fake):
-    # real-looking weight (87 kg) -> refused (not a tiny/impossible weight)
-    with pytest.raises(errors.BadInputError, match="SYNTHETIC"):
-        body.cmd_weigh_in_add(_args(weight=87.0, unit="kg", at=SYNTH_AT, preview=True))
-    # a plausible-adult weight is refused even at a far-future ts
-    with pytest.raises(errors.BadInputError, match="SYNTHETIC"):
-        body.cmd_weigh_in_add(_args(weight=60.0, unit="kg", at=SYNTH_AT, preview=True))
-    # a tiny synthetic weight at a NON-future ts is ALLOWED (Garmin refuses
-    # future-dated weigh-ins, so the tiny weight is the synthetic marker).
-    ok = body.cmd_weigh_in_add(_args(weight=1.0, unit="kg", at="2026-06-03T08:00:00", preview=True))
-    assert ok["data"]["mode"] == "preview"
-    assert "--allow-real" not in ""  # guard message documents allow-real is inert
+def test_add_real_weight_allowed_through_gate(fake):
+    """PRODUCTION: a real weigh-in (e.g. 87 kg) is allowed. Preview mints a
+    token (no write); confirm with the valid token writes it. No synthetic-only
+    restriction remains."""
+    prev = body.cmd_weigh_in_add(_args(weight=87.0, unit="kg", at="2026-06-03T08:00:00", preview=True))
+    assert prev["data"]["mode"] == "preview"
+    assert prev["data"]["summary"]["weight_kg"] == 87.0
+    assert prev["data"]["summary"]["is_test_artifact"] is False
+    assert not any(c[0] == "add_weigh_in" for c in fake.calls)  # preview wrote nothing
+    token = prev["data"]["confirm_token"]
+    out = body.cmd_weigh_in_add(_args(weight=87.0, unit="kg", at="2026-06-03T08:00:00", confirm=token))
+    assert out["data"]["weight_kg"] == 87.0
+    assert out["data"]["is_test_artifact"] is False
+    assert any(c[0] == "add_weigh_in" for c in fake.calls)
 
 
 def test_add_preview_then_confirm_captures_pk_and_audits(fake):
@@ -305,10 +307,15 @@ def test_hydration_bare_is_preview(fake):
 # ------------------------------ body-comp -------------------------------- #
 
 
-def test_body_comp_probe_synthetic_guard(fake):
-    with pytest.raises(errors.BadInputError, match="SYNTHETIC"):
-        body.cmd_body_comp_add(_args(weight=87.0, percent_fat=18.0, at=SYNTH_AT, preview=True,
-                                     percent_hydration=None, muscle_mass=None, bone_mass=None))
+def test_body_comp_real_weight_allowed_through_gate(fake):
+    """PRODUCTION: a real-weight body-composition entry is allowed through the
+    gate (preview mints a token; no synthetic-only restriction remains)."""
+    prev = body.cmd_body_comp_add(_args(weight=87.0, percent_fat=18.0,
+                                        at="2026-06-03T08:00:00", preview=True,
+                                        percent_hydration=None, muscle_mass=None, bone_mass=None))
+    assert prev["data"]["mode"] == "preview"
+    assert prev["data"]["summary"]["weight_kg"] == 87.0
+    assert prev["data"]["summary"]["is_test_artifact"] is False
 
 
 def test_body_comp_probe_add_then_cleanup(fake):

@@ -346,12 +346,17 @@ def test_window_clamps_past_start(fake, tmp_path, monkeypatch):
     assert any("clamped" in w for w in env["warnings"])
 
 
-def test_apply_refuses_non_test_week_date(fake, tmp_path):
-    # A desired session outside the test week must be refused before any token.
+def test_apply_allows_real_future_date(fake, tmp_path):
+    """PRODUCTION: a desired session on a real future date (not in any 'test
+    week') is allowed in the batch preview — no test-week restriction remains.
+    Only strictly-past dates are refused (and the window start is clamped)."""
     pdir = _seed_plan(tmp_path)
     draft = pdir / "workouts" / "awk_0.json"
     rec = json.loads(draft.read_text())
-    rec["scheduled_date"] = "2035-02-01"   # outside the test week
+    rec["scheduled_date"] = "2035-02-01"   # a real future date
     draft.write_text(json.dumps(rec), encoding="utf-8")
-    with pytest.raises(errors.BadInputError, match="outside the configured test week"):
-        workout.cmd_apply_window(_args(start="2035-01-13", end="2035-02-28", preview=True))
+    env = workout.cmd_apply_window(_args(start="2035-01-13", end="2035-02-28", preview=True))
+    assert env["data"]["mode"] == "preview"
+    # the 2035-02-01 item appears in the batch (not refused)
+    dates_in = [it["date"] for it in env["data"]["items"]]
+    assert "2035-02-01" in dates_in

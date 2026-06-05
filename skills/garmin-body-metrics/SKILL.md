@@ -21,8 +21,9 @@ issue.
 
 - `/home/node/.openclaw/workspace/knowledge/garmin/health-writes.md` — the
   per-write SAFE-test convention for ALL Phase-3 body/health writes: default
-  consent is **deny**; preview → confirm (+echo for delete); synthetic-test
-  discipline (1.0 kg @ 2035, net-zero hydration); never touch the real weigh-in.
+  consent is **ask**; preview → confirm (+echo for delete); production write
+  discipline (quote the exact value, confirm on approval); the delete provenance
+  guard means a real weigh-in the coach did not add can never be deleted.
 - `/home/node/.openclaw/workspace/knowledge/garmin/consent-and-writes.md` — the
   GATE flow every mutating skill MUST drive: quote the literal preview, confirm
   ONLY on explicit user approval, destructive deletes also need the echo code.
@@ -66,7 +67,7 @@ issue.
 
 ## The gated write flow (drive it exactly)
 
-Writes are **deny by default** and never silent. To log a weigh-in or hydration:
+Writes are **ask by default** (preview→confirm) and never silent. To log a weigh-in or hydration:
 
 1. **Read first** (`body weigh-ins` / `body hydration`) to ground the request.
 2. **Preview** the write *without* a token (a bare write defaults to preview):
@@ -81,15 +82,15 @@ Writes are **deny by default** and never silent. To log a weigh-in or hydration:
 5. The write is **audited** (samplePk, value digest, undo command). Read back
    (`body weigh-ins`) to confirm the result and report it.
 
-**Synthetic / safety guards baked into the CLI (cannot be bypassed by the model):**
-- `add_weigh_in` / `body-comp add` accept ONLY a synthetic test sample during
-  this sub-phase: an IMPOSSIBLE tiny weight (≤ 5 kg, e.g. 1.0 kg — no adult
-  weighs that) is the unmistakable synthetic marker. A real-looking weigh-in is
-  refused. (Garmin rejects future-dated weigh-ins, so the marker is the tiny
-  weight, not a 2035 date; `--allow-real` is inert.)
-- `weigh-in delete` refuses any samplePk we did not add (provenance proven from
-  the audit log) — so the **real 87 kg weigh-in can never be deleted** — and is
-  destructive (requires the echo code).
+**Safety guards baked into the CLI (cannot be bypassed by the model):**
+- `add_weigh_in` / `body-comp add` log REAL values (production). Log ONLY the
+  weight the user gave you; PREVIEW, QUOTE the exact weight/date to the user,
+  and only on explicit approval `--confirm`. Garmin rejects future-dated
+  weigh-ins, so use a recent/now timestamp.
+- `weigh-in delete` (PROVENANCE-guarded, REAL safety): refuses any samplePk the
+  coach did not add (proven from the audit log) — so a **real weigh-in the user
+  logged can never be deleted** — and is destructive (requires the echo code).
+  (`--allow-real` is a vestigial no-op.)
 
 ## Routing Pseudocode
 
@@ -115,11 +116,10 @@ gcoach body hydration --date today                        # intake vs goal (hone
 gcoach body nutrition --date today                        # food log/meals (honest empty)
 gcoach body summary --date today --weeks 12               # one bundle + availability
 
-# Gated writes (preview -> approval -> confirm). For a REAL user weigh-in the
-# coach reads it back and reports; only synthetic test samples (tiny weight) are
-# write-tested in this sub-phase.
-gcoach body weigh-in add --weight 1.0 --at 2026-06-03T08:00:00 --preview
-gcoach body weigh-in add --weight 1.0 --at 2026-06-03T08:00:00 --confirm <token>
+# Gated writes (preview -> approval -> confirm). Log the REAL weight the user
+# gave you; quote it back before confirming.
+gcoach body weigh-in add --weight 86.4 --at 2026-06-03T08:00:00 --preview
+gcoach body weigh-in add --weight 86.4 --at 2026-06-03T08:00:00 --confirm <token>
 gcoach body weigh-in delete --sample-pk <pk> --date 2026-06-03 --preview
 gcoach body weigh-in delete --sample-pk <pk> --date 2026-06-03 --confirm <token> --echo <code>
 gcoach body hydration-add --ml 500 --date today --preview        # then --confirm
@@ -133,7 +133,7 @@ gcoach body hydration-add --ml -500 --date today --confirm <tok>  # net-zero rev
 - [ ] Cross-check training load before any loss/deficit suggestion (guardrail 5).
 - [ ] For unavailable nutrition/hydration: say "not logged", never fabricate.
 - [ ] For a suspicious weigh-in: surface it, ASK; delete only a user-confirmed,
-      provenance-owned synthetic sample via the echo-gated delete.
+      provenance-owned sample (one the coach added) via the echo-gated delete.
 - [ ] To log: read → preview → quote literal preview → explicit yes → confirm
       (+echo for delete) → read back → report. Never auto-confirm. Never print tokens.
 - [ ] No calorie prescriptions, no extreme deficits, no moralizing, no diagnosis.

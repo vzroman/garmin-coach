@@ -18,20 +18,15 @@ GATED WRITES (preview -> confirm token (+echo for delete), audited + undo):
 SAFETY (plan §5 / health-writes.md): every write is dry-run by default
 (gate.resolve_write_mode), goes preview -> confirm (delete also requires the
 human-echo code), and is audited with garmin_object_id (samplePk) + an undo
-hint. Two test-artifact disciplines mirror the workout SP-C/D guards:
+hint. PRODUCTION: real weigh-ins / body-composition entries are allowed; safety
+is the gate + consent(ask) + audit + the preview SHOWING the real value, plus:
 
-  - SYNTHETIC GUARD (add_weigh_in / add_body_composition): only an obviously
-    SYNTHETIC test sample is allowed during testing — a weight at or below
-    SYNTH_MAX_KG (default 5.0 kg) AND a timestamp in a far-future year (>=2035).
-    A real-looking weigh-in cannot be added accidentally unless --allow-real
-    (OFF / inert here). This is the body analogue of `[COACH-TEST]`.
-
-  - PROVENANCE GUARD (delete_weigh_in): we refuse to delete ANY weigh-in we did
-    not add ourselves. Provenance is proven from the audit log (an add_weigh_in
-    event whose garmin_object_id == this samplePk). The real 87 kg sample (and
-    every other real sample) has no such add event, so it is REFUSED. The
+  - PROVENANCE GUARD (delete_weigh_in — REAL safety, preserved): we refuse to
+    delete ANY weigh-in we did not add ourselves. Provenance is proven from the
+    audit log (an add_weigh_in event whose garmin_object_id == this samplePk).
+    A real sample the user logged has no such add event, so it is REFUSED. The
     preview RESOLVES & SHOWS the weigh-in (date/weight) before any delete.
-    --allow-real is accepted but INERT here.
+    `--allow-real` is a vestigial accepted no-op (kept for back-compat).
 
 WEIGHT UNITS: Garmin's weight API works in GRAMS. We accept/emit kg at the CLI
 boundary and convert (kg * 1000 <-> g / 1000). See knowledge/garmin/units.md.
@@ -426,27 +421,6 @@ def _resolve_at(at_arg: str | None) -> str:
     return _dt.datetime.now().replace(microsecond=0).isoformat()
 
 
-def _enforce_synthetic(weight_kg: float, ts_iso: str, args: Any, op: str) -> None:
-    """Body analogue of the [COACH-TEST] guard: during testing only allow an
-    obviously SYNTHETIC sample. The unmistakable marker is an IMPOSSIBLE TINY
-    WEIGHT (<= SYNTH_MAX_KG, e.g. 1.0 kg — no adult weighs that), so a real-
-    looking weigh-in cannot be added accidentally. A far-future timestamp is
-    accepted but not required (Garmin refuses future-dated weigh-ins).
-    --allow-real is accepted for forward-compat but INERT here (never relaxes
-    the guard), so a real sample can never be written during testing."""
-    if getattr(args, "allow_real", False):
-        pass  # INERT in this sub-phase — the guard below still applies.
-    tiny = isinstance(weight_kg, (int, float)) and 0 < weight_kg <= SYNTH_MAX_KG
-    if tiny:
-        return
-    raise errors.BadInputError(
-        f"refusing to {op}: only SYNTHETIC test samples are allowed during "
-        f"body-metrics write-testing — weight must be <= {SYNTH_MAX_KG} kg "
-        f"(an impossible tiny weight that cannot be confused with a real "
-        f"weigh-in); got {weight_kg} kg. This guards the real account against "
-        f"an accidental real weigh-in. (--allow-real is inert in this sub-phase.)")
-
-
 def _extract_sample_pk(resp: Any) -> Any:
     """Pull the new samplePk out of an add_weigh_in response."""
     if isinstance(resp, dict):
@@ -461,10 +435,10 @@ def cmd_weigh_in_add(args: Any) -> dict[str, Any]:
     """gcoach body weigh-in add --weight <kg> [--unit kg] [--at <iso>]
     [--preview | --confirm <token>]. NON-destructive (action add_weigh_in).
 
-    Synthetic guard enforced (tiny weight + far-future ts). preview shows the
-    summary + mints a token (no echo). confirm verifies the token, adds the
-    weigh-in, CAPTURES the returned samplePk, and audits it (garmin_object_id =
-    samplePk, undo = body weigh-in delete, reversible:true).
+    PRODUCTION: real weigh-ins are allowed. preview shows the summary + mints a
+    token (no echo). confirm verifies the token, adds the weigh-in, CAPTURES the
+    returned samplePk, and audits it (garmin_object_id = samplePk, undo = body
+    weigh-in delete, reversible:true).
     """
     weight = getattr(args, "weight", None)
     if weight is None:
@@ -475,13 +449,12 @@ def cmd_weigh_in_add(args: Any) -> dict[str, Any]:
         raise errors.BadInputError("only --unit kg is supported in this sub-phase")
     ts_iso = _resolve_at(getattr(args, "at", None))
 
-    _enforce_synthetic(weight, ts_iso, args, "add a weigh-in")
-
     account = args.account
     action = "add_weigh_in"
     gate_payload = {"weight": weight, "timestamp": ts_iso}
+    is_test = isinstance(weight, (int, float)) and 0 < weight <= SYNTH_MAX_KG
     preview = {"weight_kg": weight, "unit": "kg", "timestamp": ts_iso,
-               "is_test_artifact": True}
+               "is_test_artifact": is_test}
 
     consent = consent_cmd.load_consent()
     mode = gate.resolve_write_mode(getattr(args, "preview", False), getattr(args, "confirm", None))
@@ -521,7 +494,7 @@ def cmd_weigh_in_add(args: Any) -> dict[str, Any]:
         "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
         "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
         "result": "ok" if sample_pk is not None else "added_no_pk",
-        "is_test_artifact": True,
+        "is_test_artifact": is_test,
         "weight_kg": weight, "timestamp": ts_iso,
         "undo": {"command": (f"gcoach body weigh-in delete --sample-pk {sample_pk} "
                              f"--date {cdate} --preview   # then --confirm <tok> --echo <code>"),
@@ -529,7 +502,7 @@ def cmd_weigh_in_add(args: Any) -> dict[str, Any]:
     })
 
     data = {"mode": "confirm", "samplePk": sample_pk, "weight_kg": weight,
-            "date": cdate, "timestamp": ts_iso, "is_test_artifact": True, "audited": True}
+            "date": cdate, "timestamp": ts_iso, "is_test_artifact": is_test, "audited": True}
     return success_envelope("body weigh-in add", account, data,
                             params={"mode": "confirm"}, warnings=warnings)
 
@@ -584,9 +557,9 @@ def cmd_weigh_in_delete(args: Any) -> dict[str, Any]:
     [--preview | --confirm <token> --echo <code>]. DESTRUCTIVE (delete_weigh_in).
 
     Preview RESOLVES & SHOWS the weigh-in (date/weight) before delete + mints a
-    token + echo. GUARD: refuses to delete a weigh-in we did NOT add (provenance
-    via the audit log) — so the real 87 kg sample (and any real sample) is
-    REFUSED. --allow-real is accepted but INERT here.
+    token + echo. GUARD (REAL safety, preserved): refuses to delete a weigh-in we
+    did NOT add (provenance via the audit log) — so any real sample the user
+    logged is REFUSED. `--allow-real` is a vestigial accepted no-op.
     """
     sample_pk = getattr(args, "sample_pk", None)
     date_arg = getattr(args, "date", None)
@@ -612,12 +585,11 @@ def cmd_weigh_in_delete(args: Any) -> dict[str, Any]:
     # PROVENANCE GUARD: only delete a sample WE added.
     ours = sample_pk in _added_sample_pks(account)
     if not ours:
-        # --allow-real is INERT here (never relaxes the guard in this sub-phase).
         raise errors.BadInputError(
             f"refusing to delete weigh-in samplePk {sample_pk} ({resolved_weight} kg "
             f"on {cdate}): it was NOT added by the coach (no add_weigh_in audit "
-            f"record). Only synthetic test samples we created may be deleted; this "
-            f"protects the real weigh-ins (incl. the real 87 kg sample).")
+            f"record). Only samples the coach added may be deleted; this protects "
+            f"the user's real weigh-ins.")
 
     gate_payload = {"sample_pk": sample_pk, "resolved_date": cdate,
                     "resolved_weight": resolved_weight}
@@ -651,7 +623,8 @@ def cmd_weigh_in_delete(args: Any) -> dict[str, Any]:
         "confirm_token": token,
         "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
         "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
-        "result": "deleted", "is_test_artifact": True,
+        "result": "deleted",
+        "is_test_artifact": isinstance(resolved_weight, (int, float)) and 0 < resolved_weight <= SYNTH_MAX_KG,
         "weight_kg": resolved_weight,
         "undo": {"command": None, "reversible": False},  # delete is terminal
     })
@@ -720,7 +693,7 @@ def cmd_hydration_add(args: Any) -> dict[str, Any]:
         "confirm_token": token,
         "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
         "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
-        "result": "ok", "is_test_artifact": True, "value_ml": ml,
+        "result": "ok", "is_test_artifact": False, "value_ml": ml,
         "undo": {"command": (f"gcoach body hydration add --ml {-ml} --date {cdate} "
                              f"--preview   # negate to net zero"),
                  "reversible": True},
@@ -739,17 +712,15 @@ def cmd_body_comp_add(args: Any) -> dict[str, Any]:
     """gcoach body body-comp add --weight <kg> [--percent-fat ...] [--at <iso>]
     [--preview | --confirm <token>]. NON-destructive (action add_body_composition).
 
-    A body-composition entry POLLUTES the trend, so the SAME synthetic guard as
-    add_weigh_in applies (tiny weight at a far-future timestamp). The probe is
-    tied to a deletable synthetic weigh-in: it lands as a sample on its date,
-    captured + audited by samplePk, and removed via body weigh-in delete.
+    PRODUCTION: real body-composition entries are allowed (gate + consent +
+    audit + preview apply). The entry lands as a sample on its date, captured +
+    audited by samplePk, and is removable via body weigh-in delete.
     """
     weight = getattr(args, "weight", None)
     if weight is None:
         raise errors.BadInputError("body-comp add requires --weight <kg>")
     weight = float(weight)
     ts_iso = _resolve_at(getattr(args, "at", None))
-    _enforce_synthetic(weight, ts_iso, args, "add a body-composition entry")
 
     percent_fat = getattr(args, "percent_fat", None)
     percent_hydration = getattr(args, "percent_hydration", None)
@@ -764,9 +735,10 @@ def cmd_body_comp_add(args: Any) -> dict[str, Any]:
     action = "add_body_composition"
     digest = _digest({"weight": weight, "comp": comp})
     gate_payload = {"timestamp": ts_iso, "weight": weight, "digest": digest}
+    is_test = isinstance(weight, (int, float)) and 0 < weight <= SYNTH_MAX_KG
     preview = {"weight_kg": weight, "timestamp": ts_iso, "composition": comp,
-               "is_test_artifact": True,
-               "note": "a body-composition entry pollutes the trend; this is a synthetic probe"}
+               "is_test_artifact": is_test,
+               "note": "a body-composition entry adds a sample on its date"}
 
     consent = consent_cmd.load_consent()
     mode = gate.resolve_write_mode(getattr(args, "preview", False), getattr(args, "confirm", None))
@@ -806,15 +778,15 @@ def cmd_body_comp_add(args: Any) -> dict[str, Any]:
         "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
         "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
         "result": "ok" if sample_pk is not None else "added_no_pk",
-        "is_test_artifact": True, "weight_kg": weight,
+        "is_test_artifact": is_test, "weight_kg": weight,
         "undo": {"command": (f"gcoach body weigh-in delete --sample-pk {sample_pk} "
                              f"--date {cdate} --preview   # then --confirm <tok> --echo <code>"),
                  "reversible": True},
     })
 
     data = {"mode": "confirm", "samplePk": sample_pk, "weight_kg": weight,
-            "date": cdate, "composition": comp, "is_test_artifact": True, "audited": True,
-            "cleanup_hint": f"delete the synthetic weigh-in samplePk {sample_pk} to remove it"}
+            "date": cdate, "composition": comp, "is_test_artifact": is_test, "audited": True,
+            "cleanup_hint": f"delete the weigh-in samplePk {sample_pk} to remove it"}
     return success_envelope("body body-comp add", account, data,
                             params={"mode": "confirm"}, warnings=warnings)
 
@@ -861,7 +833,7 @@ def register(subparsers: Any, common: Any = None) -> dict[str, Any]:
     p_wia = _new_writer(sub, "weigh-in", parents)
     wisub = p_wia.add_subparsers(dest="wi_subcommand", metavar="<subcommand>")
 
-    p_add = wisub.add_parser("add", help="Add a (synthetic-test) weigh-in [GATED]", parents=parents)
+    p_add = wisub.add_parser("add", help="Add a weigh-in [GATED: preview->confirm]", parents=parents)
     p_add.add_argument("--weight", type=float, required=True, help="weight in kg")
     p_add.add_argument("--unit", default="kg", help="weight unit (only kg)")
     p_add.add_argument("--at", default=None, help="ISO-8601 timestamp (default now)")
@@ -883,7 +855,7 @@ def register(subparsers: Any, common: Any = None) -> dict[str, Any]:
     p_hya.set_defaults(_handler=cmd_hydration_add)
 
     # --- writes: body-comp add --- #
-    p_bca = sub.add_parser("body-comp-add", help="Add a (synthetic-test) body-composition probe [GATED]", parents=parents)
+    p_bca = sub.add_parser("body-comp-add", help="Add a body-composition entry [GATED: preview->confirm]", parents=parents)
     p_bca.add_argument("--weight", type=float, required=True, help="weight in kg")
     p_bca.add_argument("--percent-fat", dest="percent_fat", type=float, default=None, help="body-fat %")
     p_bca.add_argument("--percent-hydration", dest="percent_hydration", type=float, default=None)
@@ -906,7 +878,7 @@ def _add_gate_flags(p: Any, destructive: bool = False) -> None:
     if destructive:
         p.add_argument("--echo", default=None, help="human-echo code shown in the destructive preview")
     p.add_argument("--allow-real", dest="allow_real", action="store_true",
-                   help="(INERT in this sub-phase) reserved; never relaxes the synthetic/provenance guard")
+                   help="(vestigial no-op; accepted for back-compat — no longer required)")
 
 
 def _dispatch(args: Any) -> dict[str, Any]:

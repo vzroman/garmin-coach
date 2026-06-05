@@ -19,10 +19,10 @@ workout went is `garmin-debrief`; building/scheduling a future workout is
 - `/home/node/.openclaw/workspace/knowledge/garmin/consent-and-writes.md` — the
   GATE flow every mutating skill MUST drive: quote the literal preview, confirm
   ONLY on explicit user approval, destructive deletes also need the echo code,
-  default consent is **deny**.
+  default consent is **ask** (preview→confirm; never silent).
 - `/home/node/.openclaw/workspace/knowledge/garmin/health-writes.md` — the
   per-write SAFE-test convention for ALL Phase-3 writes: preview → confirm
-  (+echo for delete); synthetic `[COACH-TEST]` test discipline; before==after.
+  (+echo for delete); production write discipline; before==after.
 - `/home/node/.openclaw/workspace/knowledge/garmin/audit-and-reproducibility.md`
   — every write is audited with the `garmin_object_id` (activityId) + an `undo`
   hint; reads emit a stable id `fingerprint` for before/after proofs.
@@ -34,15 +34,13 @@ workout went is `garmin-debrief`; building/scheduling a future workout is
 1. **Never delete or retype without explicit approval.** Every mutating op is
    dry-run by default (preview). Deletes are DESTRUCTIVE and additionally need
    the human echo code. Never auto-confirm in the same turn.
-2. **Never touch a REAL activity in testing.** The account has 433 real
-   activities. The CLI enforces it for you and you must not try to bypass it:
-   - **create / rename / retype** only ever operate on a `[COACH-TEST]`-named
-     activity (the NAME guard). Garmin rejects future-dated activities, so the
-     synthetic marker is the `[COACH-TEST]` name + a recent/now start, NOT a
-     far-future date.
-   - **delete** is PROVENANCE-guarded: it refuses any activityId we did not
-     create (no `create_activity` audit record). Every one of the 433 real
-     activities is therefore REFUSED — even with `--allow-real` (which is inert).
+2. **Never delete an activity the coach did not create.** `delete` is
+   PROVENANCE-guarded: it refuses any activityId without a `create_activity` /
+   `import_file` audit record. Every pre-existing real activity is therefore
+   REFUSED, even with a valid token + echo. (`--allow-real` is a vestigial
+   no-op.) create / rename / retype operate on REAL activities in production —
+   PREVIEW first, QUOTE the exact change to the user, and only on explicit
+   approval `--confirm`.
 3. **Prefer `import` over `upload` for external files.** `archive import` uses
    the Garmin import endpoint so the activity is NOT re-exported to third parties
    (Strava etc.); `archive upload` is the device-sync style path. Use import for
@@ -56,13 +54,13 @@ workout went is `garmin-debrief`; building/scheduling a future workout is
 
 ## The gated write flow (drive it exactly)
 
-Writes are **deny by default** and never silent. To create/rename/retype/delete
+Writes are **ask by default** (preview→confirm) and never silent. To create/rename/retype/delete
 an activity or import a file:
 
 1. **Read first** (`activity list` / `activity get <id>`) to ground the request
    and capture the before-snapshot (count + id fingerprint).
 2. **Preview** without a token (a bare write defaults to preview), e.g.
-   `gcoach activity create-manual --name "[COACH-TEST] easy run" --sport running
+   `gcoach activity create-manual --name "Easy run" --sport running
    --start <now> --duration-min 30 --distance-km 5 --preview`. The CLI returns a
    `summary`, a `confirm_token`, and (for delete) an `echo_code`.
 3. **Quote the literal preview** and ASK for explicit approval. Do NOT
@@ -98,11 +96,11 @@ gcoach activity get <id>                        # one activity (name/type/date)
 gcoach activity by-date --start 2026-06-01 --end today
 gcoach activity types                           # valid typeKeys for retype
 
-# Gated writes (preview -> approval -> confirm). Synthetic-only in testing:
-gcoach activity create-manual --name "[COACH-TEST] easy run" --sport running \
+# Gated writes (preview -> approval -> confirm). Real activities in production:
+gcoach activity create-manual --name "Easy run" --sport running \
     --start 2026-06-03T07:00:00.000 --duration-min 30 --distance-km 5 --preview
 gcoach activity create-manual ... --confirm <token>
-gcoach activity rename --id <id> --name "[COACH-TEST] renamed" --preview   # then --confirm
+gcoach activity rename --id <id> --name "Recovery jog" --preview   # then --confirm
 gcoach activity retype --id <id> --type walking --preview                  # then --confirm
 gcoach activity delete --id <id> --preview                                  # DESTRUCTIVE
 gcoach activity delete --id <id> --confirm <token> --echo <code>
@@ -113,15 +111,16 @@ gcoach archive upload --file ride.tcx --preview     # then --confirm
 ## Workflow Checklist
 
 - [ ] Re-read consent-and-writes.md + health-writes.md before any write.
-- [ ] "I forgot to log my run" → create-manual with a `[COACH-TEST]` name (in
-      testing) and a recent/now start (Garmin rejects future dates) → PREVIEW →
-      quote it → explicit yes → confirm → read back.
-- [ ] Rename/retype: read the activity first; preview; only ever a `[COACH-TEST]`
-      record; quote preview; explicit yes; confirm; read back.
+- [ ] "I forgot to log my run" → create-manual with the real name and a
+      recent/now start (Garmin rejects future dates) → PREVIEW → quote it →
+      explicit yes → confirm → read back.
+- [ ] Rename/retype: read the activity first; preview; quote preview; explicit
+      yes; confirm; read back.
 - [ ] Delete: capture the before count/fingerprint; preview (shows the object +
       echo); explicit yes; confirm + echo; assert count back to before.
-- [ ] Provenance/NAME guard refusals are EXPECTED for real activities — relay the
-      message; never try to bypass; never use `--allow-real` (inert).
+- [ ] Delete PROVENANCE-guard refusals are EXPECTED for activities the coach did
+      not create — relay the message; never try to bypass. (`--allow-real` is a
+      vestigial no-op.)
 - [ ] Import vs upload: prefer import (no third-party re-export) unless asked.
 - [ ] Performance questions → hand off to garmin-debrief. Never auto-confirm.
       Never print tokens.

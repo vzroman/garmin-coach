@@ -177,11 +177,22 @@ def test_create_bare_defaults_to_preview(fake):
     assert not any(c[0] == "create_manual_activity" for c in fake.calls)
 
 
-def test_create_name_guard_refuses_real_name(fake):
-    with pytest.raises(errors.BadInputError, match="COACH-TEST"):
-        activity.cmd_create_manual(_args(name="Morning Run", sport="running",
-                                         start="2026-06-03T07:00:00.000",
-                                         duration_min=30, distance_km=5.0, tz="UTC", preview=True))
+def test_create_real_name_allowed_through_gate(fake):
+    """PRODUCTION: a real-named manual activity is allowed through the gate
+    (preview mints a token; no [COACH-TEST] name requirement remains)."""
+    prev = activity.cmd_create_manual(_args(name="Morning Run", sport="running",
+                                            start="2026-06-03T07:00:00.000",
+                                            duration_min=30, distance_km=5.0, tz="UTC", preview=True))
+    assert prev["data"]["mode"] == "preview"
+    assert prev["data"]["summary"]["name"] == "Morning Run"
+    assert prev["data"]["summary"]["is_test_artifact"] is False
+    assert not any(c[0] == "create_manual_activity" for c in fake.calls)
+    out = activity.cmd_create_manual(_args(name="Morning Run", sport="running",
+                                           start="2026-06-03T07:00:00.000",
+                                           duration_min=30, distance_km=5.0, tz="UTC",
+                                           confirm=prev["data"]["confirm_token"]))
+    assert str(out["data"]["activityId"]) in fake.acts
+    assert out["data"]["is_test_artifact"] is False
 
 
 def test_create_preview_then_confirm_captures_id_and_audits(fake):
@@ -230,9 +241,15 @@ def _create_synth(fake):
 # ------------------------------- rename ---------------------------------- #
 
 
-def test_rename_guard_refuses_real_activity(fake):
-    with pytest.raises(errors.BadInputError, match="COACH-TEST"):
-        activity.cmd_rename(_args(id=REAL_ID, name="[COACH-TEST] x", preview=True))
+def test_rename_real_activity_allowed_through_gate(fake):
+    """PRODUCTION: renaming a real activity is allowed (non-destructive edit;
+    gate + consent(ask) + audit apply; no [COACH-TEST] requirement)."""
+    prev = activity.cmd_rename(_args(id=REAL_ID, name="Easy recovery jog", preview=True))
+    assert prev["data"]["summary"]["current_name"] == "Morning Run"
+    assert prev["data"]["summary"]["new_name"] == "Easy recovery jog"
+    activity.cmd_rename(_args(id=REAL_ID, name="Easy recovery jog",
+                             confirm=prev["data"]["confirm_token"]))
+    assert fake.acts[REAL_ID]["activityName"] == "Easy recovery jog"
 
 
 def test_rename_preview_then_confirm(fake):
@@ -245,10 +262,13 @@ def test_rename_preview_then_confirm(fake):
     assert audit_cmd.query_events(action="edit_activity")
 
 
-def test_rename_to_non_test_name_refused(fake):
+def test_rename_to_real_name_allowed(fake):
+    """PRODUCTION: renaming to a real (non-[COACH-TEST]) name is allowed."""
     aid = _create_synth(fake)
-    with pytest.raises(errors.BadInputError, match="COACH-TEST"):
-        activity.cmd_rename(_args(id=aid, name="Real Run", preview=True))
+    prev = activity.cmd_rename(_args(id=aid, name="Real Run", preview=True))
+    assert prev["data"]["summary"]["new_name"] == "Real Run"
+    activity.cmd_rename(_args(id=aid, name="Real Run", confirm=prev["data"]["confirm_token"]))
+    assert fake.acts[aid]["activityName"] == "Real Run"
 
 
 # ------------------------------- retype ---------------------------------- #
@@ -273,15 +293,16 @@ def test_retype_unknown_type_refused(fake):
 
 
 def test_delete_provenance_guard_refuses_real_id(fake):
-    # Refused by the [COACH-TEST] live-name guard (runs first); a real activity
-    # ("Morning Run") is never deletable. Provenance guard is the second barrier.
-    with pytest.raises(errors.BadInputError, match="COACH-TEST"):
+    # PROVENANCE GUARD (REAL safety, preserved): a real activity ("Morning Run")
+    # the coach did NOT create is never deletable, even at preview.
+    with pytest.raises(errors.BadInputError, match="NOT created by the coach"):
         activity.cmd_delete(_args(id=REAL_ID, preview=True))
     assert REAL_ID in fake.acts  # untouched
 
 
 def test_delete_provenance_guard_refuses_real_even_with_allow_real(fake):
-    with pytest.raises(errors.BadInputError, match="COACH-TEST"):
+    # --allow-real is a vestigial no-op; the provenance guard still refuses.
+    with pytest.raises(errors.BadInputError, match="NOT created by the coach"):
         activity.cmd_delete(_args(id=REAL_ID, preview=True, allow_real=True))
     assert REAL_ID in fake.acts
 
@@ -323,21 +344,21 @@ def test_delete_unknown_id_refused(fake):
 # ----------- SP-7 forged-audit bypass closure (CRITICAL fix) ------------- #
 
 
-def test_forged_create_audit_does_not_make_real_id_deletable(fake):
-    """A FORGED create_activity audit event for a REAL activityId must NOT make
-    it deletable. The [COACH-TEST] name guard refuses it before provenance even
-    matters (the real activity's live name is not [COACH-TEST])."""
-    # Forge provenance DIRECTLY into the log (bypassing the now-hardened CLI) to
-    # prove the delete is STILL refused by the name guard alone.
-    audit_cmd.append_event({
-        "action": "create_activity", "account": "default",
-        "garmin_object_id": REAL_ID, "object_type": "activity",
-        "name": "Morning Run", "is_test_artifact": True,
-    })
-    # Provenance now (wrongly) says we created it...
-    assert REAL_ID in activity._created_activity_ids("default")
-    # ...but delete is still REFUSED by the [COACH-TEST] live-name guard.
-    with pytest.raises(errors.BadInputError, match="COACH-TEST"):
+def test_forged_provenance_via_public_audit_cli_is_refused(fake):
+    """The forgery vector is CLOSED at its source: the public `gcoach audit log`
+    CLI REFUSES to append any write-action event (the only supported way to add
+    provenance is the real in-process append during a gated create/confirm). So
+    a real activity the coach did not create can never gain forged provenance,
+    and the delete provenance guard therefore stays effective."""
+    # Attempt to forge create_activity provenance for the REAL id via the CLI.
+    ev = json.dumps({"action": "create_activity", "account": "default",
+                     "garmin_object_id": REAL_ID, "object_type": "activity",
+                     "name": "Morning Run"})
+    with pytest.raises(errors.BadInputError, match="write-action"):
+        audit_cmd.cmd_log(SimpleNamespace(account="default", event=ev))
+    # No provenance was created -> delete is still refused by the provenance guard.
+    assert REAL_ID not in activity._created_activity_ids("default")
+    with pytest.raises(errors.BadInputError, match="NOT created by the coach"):
         activity.cmd_delete(_args(id=REAL_ID, preview=True))
     assert REAL_ID in fake.acts  # untouched
 

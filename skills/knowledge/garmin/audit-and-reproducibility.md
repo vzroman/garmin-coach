@@ -23,13 +23,13 @@ automatic on the write path; skills mainly QUERY it.
 | `inputs_digest` | digest of the inputs (reproducibility) |
 | `result` | `ok` / an error marker |
 | `undo` | `{command, reversible}` — the reverse command and whether it can be undone |
-| `is_test_artifact` | true for `[COACH-TEST]` far-future artifacts |
+| `is_test_artifact` | true only for synthetic `[COACH-TEST]` probe artifacts (informational) |
 
 ## Querying
 
 ```bash
 gcoach audit query --action delete_workout
-gcoach audit query --since 2035-01-01T00:00:00Z --until 2035-02-01T00:00:00Z
+gcoach audit query --since 2026-06-01T00:00:00Z --until 2026-07-01T00:00:00Z
 gcoach audit query --plan <plan_id>
 gcoach audit query --garmin-id <workout-or-scheduled-id>
 ```
@@ -51,9 +51,9 @@ is `reversible`:
 - `upload_workout` → reversible via `delete_workout` (its template id).
 - `delete_workout` → **terminal** (`reversible:false`) — cannot be undone.
 
-Use undo-hints to plan cleanup of `[COACH-TEST]` artifacts (unschedule first,
-then delete the template) and to verify the account returned to its pre-test
-snapshot.
+Use undo-hints to reverse a write (unschedule first, then delete the template)
+and — for a readiness probe you intend to clean up — to verify the account
+returned to its pre-probe snapshot.
 
 ## Guardrails
 

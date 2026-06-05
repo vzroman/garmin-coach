@@ -661,13 +661,13 @@ def _save_draft(
 # SP-C — LIVE WRITES: list / get (read) + upload / delete (gated+audited)  #
 # ====================================================================== #
 #
-# These are the FIRST subcommands that touch the user's real Garmin account.
+# These subcommands touch the user's real Garmin account (PRODUCTION).
 # Every mutating path is dry-run by default (gate.resolve_write_mode), goes
 # preview -> confirm (single-use token; delete also requires the human-echo
-# code), and writes an audit event. In SP-C the workout NAME must start with
-# `[COACH-TEST]` for both upload and delete (a hard guard against ever creating
-# or nuking a real template during write-testing). A `--allow-real` flag exists
-# but is INERT in SP-C (real plans are SP-E+).
+# code), and writes an audit event. REAL (non-`[COACH-TEST]`) workout names are
+# allowed: safety is the gate + consent(ask) + audit + the preview SHOWING the
+# exact real object before any write. The `--allow-real` flag is a vestigial
+# accepted no-op (kept for back-compat; no longer required for anything).
 
 # The library has typed upload_* methods for these sports; others use raw
 # upload_workout(dict).
@@ -684,20 +684,6 @@ def _client(args: Any) -> Any:
     """Authenticate a Garmin client from the token store (online)."""
     return client_factory.login_with_tokens(
         args.account, retries=getattr(args, "retries", 2))
-
-
-def _enforce_test_prefix(name: str, args: Any, op: str) -> None:
-    """Hard guard: in SP-C, upload/delete only ever touch `[COACH-TEST]` names.
-
-    `--allow-real` is accepted but INERT here (real-plan writes are a later
-    sub-phase); it never relaxes the guard in SP-C.
-    """
-    if (name or "").startswith(TEST_PREFIX):
-        return
-    raise errors.BadInputError(
-        f"refusing to {op} a workout whose name does not start with "
-        f"'{TEST_PREFIX}': {name!r}. SP-C only ever creates/deletes test "
-        f"artifacts; this protects pre-existing real templates.")
 
 
 def _normalize_workout(w: dict[str, Any]) -> dict[str, Any]:
@@ -809,7 +795,7 @@ def _upload_summary(result: dict[str, Any]) -> dict[str, Any]:
         "estimated_duration_secs": result["estimated_duration_secs"],
         "target_zones": result["target_zones"],
         "outline": result["summary"].get("outline"),
-        "is_test_artifact": True,
+        "is_test_artifact": str(result.get("name") or "").startswith(TEST_PREFIX),
     }
 
 
@@ -826,9 +812,6 @@ def cmd_upload(args: Any) -> dict[str, Any]:
     result, warnings = compile_workout(spec)
     name = result["name"]
     sport = result["sport"]
-
-    # SP-C guard: only ever create `[COACH-TEST]` artifacts.
-    _enforce_test_prefix(name, args, "upload")
 
     # Lint must pass before we are willing to send anything to Garmin.
     lint_errors, lint_warns = lint_payload(result)
@@ -894,7 +877,7 @@ def cmd_upload(args: Any) -> dict[str, Any]:
         "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
         "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
         "result": "ok" if new_id is not None else "uploaded_no_id",
-        "is_test_artifact": True,
+        "is_test_artifact": str(name or "").startswith(TEST_PREFIX),
         "undo": {
             "command": (f"gcoach workout delete --workout-id {new_id} "
                         f"--preview   # then --confirm <tok> --echo <code>"),
@@ -910,7 +893,7 @@ def cmd_upload(args: Any) -> dict[str, Any]:
         "workoutId": new_id,
         "name": name,
         "sport": sport,
-        "is_test_artifact": True,
+        "is_test_artifact": str(name or "").startswith(TEST_PREFIX),
         "audited": True,
         "draft_updated_path": draft_path,
     }
@@ -964,15 +947,36 @@ def _mark_draft_uploaded(
 # -------------------------------- delete -------------------------------- #
 
 
+def _created_workout_ids(account: str) -> set[str]:
+    """The set of workoutIds WE created (provenance via the audit log).
+
+    A template delete is permitted only for a workoutId that has a prior
+    upload_workout audit event on this account (the only path by which the coach
+    creates a template). The account's pre-existing real templates have no such
+    event, so each is REFUSED — mirrors activity._created_activity_ids.
+    """
+    ids: set[str] = set()
+    for ev in audit_cmd.query_events(action="upload_workout"):
+        if (ev.get("account") == account
+                and ev.get("garmin_workout_id") is not None):
+            ids.add(str(ev.get("garmin_workout_id")))
+    return ids
+
+
 def cmd_delete(args: Any) -> dict[str, Any]:
     """gcoach workout delete --workout-id <id> [--preview | --confirm <tok> --echo <code>].
 
     DESTRUCTIVE. preview RESOLVES the workout (get_workout_by_id) and SHOWS its
     name+sport so the user sees exactly WHAT will be deleted (R1), then mints a
     token + human-echo code. confirm requires the token AND the echoed code,
-    deletes via delete_workout, and audits (reversible:false). In SP-C the target
-    name MUST start with `[COACH-TEST]` (hard guard against deleting a real
-    template during testing).
+    deletes via delete_workout, and audits (reversible:false).
+
+    PROVENANCE GUARD (REAL safety, preserved): only a template the coach CREATED
+    (a prior upload_workout audit event on this account) may be deleted. A
+    pre-existing real template has no such event, so it is REFUSED at BOTH
+    preview AND confirm — even with a valid token + correct echo. The coach can
+    NEVER delete a template it did not upload; this protects the account's
+    pre-existing real templates (the PRESERVE invariant).
     """
     wid = getattr(args, "workout_id", None)
     if wid is None:
@@ -985,7 +989,7 @@ def cmd_delete(args: Any) -> dict[str, Any]:
         getattr(args, "preview", False), getattr(args, "confirm", None))
 
     # Resolve the workout NOW (both preview and confirm) so we (a) show the user
-    # the object and (b) enforce the [COACH-TEST] guard against the live name.
+    # the object and (b) enforce the PROVENANCE guard against the live name.
     client = _client(args)
     workout = client.get_workout_by_id(wid)
     if not workout:
@@ -993,8 +997,17 @@ def cmd_delete(args: Any) -> dict[str, Any]:
     resolved_name = workout.get("workoutName")
     resolved_sport = (workout.get("sportType") or {}).get("sportTypeKey")
 
-    # SP-C guard: never delete a non-test template.
-    _enforce_test_prefix(resolved_name, args, "delete")
+    # PROVENANCE GUARD (REAL safety, preserved): only delete a template WE
+    # created (a prior upload_workout audit event). A pre-existing real template
+    # has no such event, so it is REFUSED at BOTH preview and confirm — the coach
+    # can NEVER delete a template it did not upload, even with a valid token +
+    # echo. This fires on the preview path too so a token can never even be
+    # minted for a non-coach template, and a forged/old token can't slip through.
+    if str(wid) not in _created_workout_ids(account):
+        raise errors.BadInputError(
+            f"refusing to delete workout {wid} ({resolved_name!r}): it was NOT "
+            f"created by the coach (no upload_workout audit record). This "
+            f"protects the account's pre-existing real templates.")
 
     # Gate identity includes the resolved name so a preview of THIS object is
     # required; if the id later resolves to something else the fp won't match.
@@ -1083,19 +1096,24 @@ def cmd_delete(args: Any) -> dict[str, Any]:
 # the library subtracts 1 internally. A date window that spans two months needs
 # TWO calls (one per month) which we then MERGE + dedupe (§1.1 / R12).
 #
-# Test-week guard (§3): `schedule add` refuses any date OUTSIDE the configured
-# far-future test week (default 2035-01-13..2035-01-19, env GCOACH_TEST_WEEK)
-# unless --allow-real, which is OFF (inert) in SP-D. `schedule remove` runs a
-# GUARD that refuses today/past dates AND any item not coach-authored (proven via
-# the audit/our-records provenance check).
+# Date guards (PRODUCTION): `schedule add` refuses only a strictly-PAST date —
+# today and any future date are allowed. `schedule remove` runs a GUARD that
+# refuses today/past dates AND any item not coach-authored (proven via the
+# audit/our-records provenance check — a REAL safety guard, preserved).
+#
+# `_test_week` / `_in_test_week` below are an OPTIONAL convenience kept for
+# future manual testing (env GCOACH_TEST_WEEK). They DO NOT gate any real write.
 
 # Default far-future test week (inclusive). Overridable via GCOACH_TEST_WEEK as
-# "YYYY-MM-DD..YYYY-MM-DD".
+# "YYYY-MM-DD..YYYY-MM-DD". OPTIONAL convenience only — never gates real writes.
 _DEFAULT_TEST_WEEK = ("2035-01-13", "2035-01-19")
 
 
 def _test_week() -> tuple[str, str]:
-    """Resolve the configured far-future test week (start, end) inclusive."""
+    """Resolve the optional convenience test week (start, end) inclusive.
+
+    Not used to gate any real write; kept for future manual testing only.
+    """
     raw = os.getenv("GCOACH_TEST_WEEK")
     if raw and ".." in raw:
         start, _, end = raw.partition("..")
@@ -1287,8 +1305,9 @@ def cmd_schedule_add(args: Any) -> dict[str, Any]:
     date, undo=schedule remove, reversible:true, is_test_artifact), and updates the
     §7.5 workout object (garmin_scheduled_workout_id, approval_status=scheduled).
 
-    Date GUARD (§3): refuses any date outside the configured far-future test week
-    unless --allow-real (INERT/OFF in SP-D), and always refuses today/past.
+    Date GUARD: refuses a strictly-PAST date; today and any future date are
+    allowed (production). Safety is the gate + consent(ask) + audit + the
+    preview SHOWING the real template+date before any write.
     """
     wid = getattr(args, "workout_id", None)
     date_arg = getattr(args, "date", None)
@@ -1299,30 +1318,22 @@ def cmd_schedule_add(args: Any) -> dict[str, Any]:
     account = args.account
     action = "schedule_workout"
 
-    # --- date guards (apply to BOTH preview and confirm so a preview can never
-    # mint a token for a forbidden date) ---
+    # --- past-date sanity guard (applies to BOTH preview and confirm so a
+    # preview can never mint a token for a forbidden date). Today and future
+    # are ALLOWED; only a strictly-past date is refused. ---
     today = dates.resolve_date("today")
-    if date <= today:
+    if date < today:
         raise errors.BadInputError(
-            f"refusing to schedule on {date}: it is today or in the past "
-            f"(today={today}). Scheduling only ever targets the far-future test "
-            f"week in this phase.")
-    allow_real = bool(getattr(args, "allow_real", False))
-    if not _in_test_week(date) and not allow_real:
-        ts, te = _test_week()
-        raise errors.BadInputError(
-            f"refusing to schedule on {date}: outside the configured test week "
-            f"{ts}..{te} (env GCOACH_TEST_WEEK). --allow-real is OFF in this phase.")
+            f"refusing to schedule on {date}: it is in the past (today={today}). "
+            f"Scheduling today or any future date is allowed.")
 
-    # Resolve the template NOW so preview SHOWS the real object + we can enforce
-    # the [COACH-TEST] guard on the live name (never schedule a real template).
+    # Resolve the template NOW so preview SHOWS the real object before any write.
     client = _client(args)
     workout = client.get_workout_by_id(wid)
     if not workout:
         raise errors.NotFoundError(f"workout {wid} not found; nothing to schedule")
     resolved_name = workout.get("workoutName")
     resolved_sport = (workout.get("sportType") or {}).get("sportTypeKey")
-    _enforce_test_prefix(resolved_name, args, "schedule")
 
     gate_payload = {"workout_id": str(wid), "date": date}
     consent = consent_cmd.load_consent()
@@ -1649,9 +1660,11 @@ def cmd_schedule_remove(args: Any) -> dict[str, Any]:
 #   manifest of exact `gcoach` undo commands (most-recent-first) for the items
 #   already done. No silent partial state.
 #
-# Inherited guards: every scheduled date must be in the far-future test week and
-# strictly after athlete-today; --allow-real is OFF/inert. The rolling start is
-# clamped to max(start, athlete_today) so we never act on the past.
+# Date guard (PRODUCTION): every written item's date must be today or future
+# (only strictly-past is refused). The rolling start is clamped to
+# max(start, athlete_today) so we never act on the past. Real plan workouts are
+# allowed; provenance still governs REPLACE (only coach-scheduled entries are
+# removable; non-coach calendar items are always LEFT).
 
 
 def _desired_window(plan_id: str, start: str, end: str) -> tuple[list[dict[str, Any]], list[str]]:
@@ -1772,18 +1785,14 @@ def cmd_apply_window(args: Any) -> dict[str, Any]:
     desired_by_awid = {d["agent_workout_id"]: d for d in desired}
 
     # Every CREATE_AND_SCHEDULE / SCHEDULE / REPLACE writes a calendar entry on
-    # the item's date; enforce the inherited test-week + future-date guards so a
-    # preview can never mint a token for a forbidden write.
-    allow_real = bool(getattr(args, "allow_real", False))
+    # the item's date; enforce the past-date sanity guard so a preview can never
+    # mint a token for a strictly-past write. Real (non-[COACH-TEST]) plan
+    # workouts are allowed (production); safety is the batch gate token +
+    # consent + per-item audit + the preview showing the full item list.
     for it in rec["items"]:
         if it["action"] == reconcile.LEAVE:
             continue
-        _guard_apply_date(it["date"], today, allow_real)
-        if not str(it.get("name") or "").startswith(TEST_PREFIX):
-            raise errors.BadInputError(
-                f"refusing to apply item {it.get('name')!r} on {it.get('date')}: "
-                f"name does not start with '{TEST_PREFIX}'. apply-window only ever "
-                f"writes [COACH-TEST] artifacts in this phase.")
+        _guard_apply_date(it["date"], today)
 
     gate_payload = {
         "plan_id": plan_id,
@@ -1840,16 +1849,16 @@ def cmd_apply_window(args: Any) -> dict[str, Any]:
                           token, warnings, desired_by_awid)
 
 
-def _guard_apply_date(date: str, today: str, allow_real: bool) -> None:
-    """Inherited SP-D date guard for every written item in the batch."""
-    if date <= today:
+def _guard_apply_date(date: str, today: str) -> None:
+    """Past-date sanity guard for every written item in the batch.
+
+    Today and future are allowed (production); only a strictly-past date is
+    refused (we never act on the past — the window start is also clamped to
+    >= today by the caller).
+    """
+    if date < today:
         raise errors.BadInputError(
-            f"refusing to apply on {date}: it is today or in the past (today={today}).")
-    if not _in_test_week(date) and not allow_real:
-        ts, te = _test_week()
-        raise errors.BadInputError(
-            f"refusing to apply on {date}: outside the configured test week "
-            f"{ts}..{te} (env GCOACH_TEST_WEEK). --allow-real is OFF in this phase.")
+            f"refusing to apply on {date}: it is in the past (today={today}).")
 
 
 def _execute_batch(
@@ -1953,7 +1962,8 @@ def _apply_one_item(
             "garmin_scheduled_workout_id": old_sid, "date": date, "sport": sport,
             "name": it.get("replace_old_name"), "confirm_token": token,
             "consent_state": consent_cmd.effective_decision(consent, "apply_window")["decision"],
-            "result": "unscheduled", "is_test_artifact": True,
+            "result": "unscheduled",
+            "is_test_artifact": str(it.get("replace_old_name") or "").startswith(TEST_PREFIX),
             "undo": {"command": (f"gcoach workout schedule add --workout-id "
                                  f"{it.get('replace_workout_id')} --date {date} --preview"),
                      "reversible": True},
@@ -1987,7 +1997,7 @@ def _apply_one_item(
             "confirm_token": token,
             "consent_state": consent_cmd.effective_decision(consent, "apply_window")["decision"],
             "result": "ok" if workout_id is not None else "uploaded_no_id",
-            "is_test_artifact": True,
+            "is_test_artifact": str(name or "").startswith(TEST_PREFIX),
             "undo": {"command": (f"gcoach workout delete --workout-id {workout_id} "
                                  f"--preview   # then --confirm <tok> --echo <code>"),
                      "reversible": False},
@@ -2016,7 +2026,7 @@ def _apply_one_item(
             "date": date, "sport": sport, "name": name, "confirm_token": token,
             "consent_state": consent_cmd.effective_decision(consent, "apply_window")["decision"],
             "result": "scheduled" if scheduled_id is not None else "scheduled_no_id",
-            "is_test_artifact": True,
+            "is_test_artifact": str(name or "").startswith(TEST_PREFIX),
             "undo": {"command": (f"gcoach workout schedule remove --scheduled-id "
                                  f"{scheduled_id} --preview   # then --confirm <tok> --echo <code>"),
                      "reversible": True},
@@ -2105,7 +2115,7 @@ def register(subparsers: Any, common: Any = None) -> dict[str, Any]:
     # --- SP-C writes (gated + audited) ---
     p_up = sub.add_parser(
         "upload",
-        help="Upload a [COACH-TEST] template (preview->confirm; gated+audited)",
+        help="Upload a workout template (preview->confirm; gated+audited)",
         parents=parents)
     p_up.add_argument("--spec", required=True, help="intent spec JSON file path, or '-' for stdin")
     p_up.add_argument("--preview", action="store_true",
@@ -2113,12 +2123,12 @@ def register(subparsers: Any, common: Any = None) -> dict[str, Any]:
     p_up.add_argument("--confirm", default=None, metavar="TOKEN",
                       help="confirm token minted by a matching --preview")
     p_up.add_argument("--allow-real", dest="allow_real", action="store_true",
-                      help="(INERT in SP-C) reserved for non-test plans in a later sub-phase")
+                      help="(vestigial no-op; accepted for back-compat — no longer required)")
     p_up.set_defaults(_handler=cmd_upload)
 
     p_del = sub.add_parser(
         "delete",
-        help="DELETE a [COACH-TEST] template (destructive: preview->confirm+echo)",
+        help="DELETE a workout template (destructive: preview->confirm+echo)",
         parents=parents)
     p_del.add_argument("--workout-id", dest="workout_id", required=True,
                        help="numeric Garmin workout id to delete")
@@ -2129,7 +2139,7 @@ def register(subparsers: Any, common: Any = None) -> dict[str, Any]:
     p_del.add_argument("--echo", default=None, metavar="CODE",
                        help="the human-echo code shown in the destructive preview")
     p_del.add_argument("--allow-real", dest="allow_real", action="store_true",
-                       help="(INERT in SP-C) reserved for non-test templates later")
+                       help="(vestigial no-op; accepted for back-compat — no longer required)")
     p_del.set_defaults(_handler=cmd_delete)
 
     # --- SP-D calendar scheduling (read + gated/audited writes) ---
@@ -2148,18 +2158,18 @@ def register(subparsers: Any, common: Any = None) -> dict[str, Any]:
 
     p_sa = ssub.add_parser(
         "add",
-        help="Schedule a [COACH-TEST] template on a far-future test date "
-             "(non-destructive: preview->confirm)",
+        help="Schedule a template on a date (today or future; "
+             "non-destructive: preview->confirm)",
         parents=parents)
     p_sa.add_argument("--workout-id", dest="workout_id", required=True,
                       help="numeric Garmin workout (template) id to schedule")
-    p_sa.add_argument("--date", required=True, help="target date YYYY-MM-DD (must be in the test week)")
+    p_sa.add_argument("--date", required=True, help="target date YYYY-MM-DD (today or future)")
     p_sa.add_argument("--preview", action="store_true",
                       help="dry-run: resolve+show the workout + mint a confirm token (no write)")
     p_sa.add_argument("--confirm", default=None, metavar="TOKEN",
                       help="confirm token minted by a matching --preview")
     p_sa.add_argument("--allow-real", dest="allow_real", action="store_true",
-                      help="(INERT/OFF in SP-D) reserved for real-date scheduling in a later phase")
+                      help="(vestigial no-op; accepted for back-compat — no longer required)")
     p_sa.set_defaults(_handler=cmd_schedule_add)
 
     p_sr = ssub.add_parser(
@@ -2193,7 +2203,7 @@ def register(subparsers: Any, common: Any = None) -> dict[str, Any]:
     p_aw.add_argument("--echo", default=None, metavar="CODE",
                       help="the human-echo code (required when the batch is destructive)")
     p_aw.add_argument("--allow-real", dest="allow_real", action="store_true",
-                      help="(INERT/OFF in this phase) reserved for real-date windows later")
+                      help="(vestigial no-op; accepted for back-compat — no longer required)")
     p_aw.set_defaults(_handler=cmd_apply_window)
 
     return {"workout": _dispatch}

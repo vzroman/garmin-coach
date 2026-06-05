@@ -423,9 +423,12 @@ def test_phase3_destructive_set_via_is_destructive():
 
 
 def test_phase3_delete_weigh_in_deny_blocks_even_with_token():
-    """Deny (the default for the new actions) beats a valid token."""
+    """SAFETY (preserved): consent `deny` for an action beats a valid token.
+
+    The production default is `ask`, so we explicitly SET deny here to prove the
+    gate still refuses a write even with a correctly-minted token."""
     fw = FakeWriter()
-    consent = _consent()  # delete_weigh_in defaults to deny
+    consent = _consent(permissions={"delete_weigh_in": "deny"})
     payload = {"sample_pk": "pk-1", "resolved_date": "2035-01-13", "resolved_weight": 1.0}
     tok = gate.mint_token("delete_weigh_in", "default", payload, destructive=True)["token"]
     with pytest.raises(gate.ConsentDeniedError, match="denies"):

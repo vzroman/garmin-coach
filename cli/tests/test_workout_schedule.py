@@ -190,28 +190,46 @@ def test_add_token_single_use(fake):
     assert len(fake.calendar) == 1
 
 
-def test_add_refuses_non_test_week_date(fake):
+def test_add_allows_real_near_future_date(fake):
+    """PRODUCTION: a real near-future date (not in any 'test week') is allowed
+    through the gate — no test-week restriction remains."""
     wid = _seed_template(fake)
-    with pytest.raises(errors.BadInputError, match="outside the configured test week"):
-        workout.cmd_schedule_add(_args(workout_id=str(wid), date="2035-02-01", preview=True))
+    prev = workout.cmd_schedule_add(
+        _args(workout_id=str(wid), date="2026-06-12", preview=True))
+    assert prev["data"]["mode"] == "preview"
+    assert prev["data"]["summary"]["date"] == "2026-06-12"
+    assert fake.calendar == {}  # preview wrote nothing
+    token = prev["data"]["confirm_token"]
+    out = workout.cmd_schedule_add(
+        _args(workout_id=str(wid), date="2026-06-12", confirm=token))
+    assert out["data"]["date"] == "2026-06-12"
+    assert fake.calendar  # scheduled
+
+
+def test_add_allows_today_but_refuses_strictly_past(fake):
+    wid = _seed_template(fake)
+    # today (pinned 2026-06-03) is now ALLOWED (preview mints a token).
+    prev = workout.cmd_schedule_add(
+        _args(workout_id=str(wid), date="2026-06-03", preview=True))
+    assert prev["data"]["mode"] == "preview"
     assert fake.calendar == {}
-
-
-def test_add_refuses_today_or_past_date(fake, monkeypatch):
-    wid = _seed_template(fake)
-    # A date <= the pinned today (2026-06-03) is refused before minting.
-    with pytest.raises(errors.BadInputError, match="today or in the past"):
-        workout.cmd_schedule_add(_args(workout_id=str(wid), date="2026-06-03", preview=True))
-    with pytest.raises(errors.BadInputError, match="today or in the past"):
+    # strictly-past is still REFUSED before minting.
+    with pytest.raises(errors.BadInputError, match="in the past"):
         workout.cmd_schedule_add(_args(workout_id=str(wid), date="2020-01-01", preview=True))
     assert fake.calendar == {}
 
 
-def test_add_refuses_non_test_prefix_template(fake):
+def test_add_real_named_template_allowed(fake):
+    """PRODUCTION: a real (non-[COACH-TEST]) template can be scheduled through
+    the gate — no name requirement remains."""
     _seed_template(fake, wid=5, name="My Real Marathon Workout")
-    with pytest.raises(errors.BadInputError, match="COACH-TEST"):
-        workout.cmd_schedule_add(_args(workout_id="5", date=TEST_DATE, preview=True))
+    prev = workout.cmd_schedule_add(_args(workout_id="5", date=TEST_DATE, preview=True))
+    assert prev["data"]["summary"]["name"] == "My Real Marathon Workout"
     assert fake.calendar == {}
+    token = prev["data"]["confirm_token"]
+    out = workout.cmd_schedule_add(_args(workout_id="5", date=TEST_DATE, confirm=token))
+    assert out["data"]["name"] == "My Real Marathon Workout"
+    assert fake.calendar
 
 
 def test_add_unknown_template_refused(fake):

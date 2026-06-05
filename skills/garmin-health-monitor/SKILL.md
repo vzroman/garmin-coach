@@ -147,7 +147,7 @@ after any gcoach call -> parse `ok`; on ok:false follow resilience.md for error_
 - `health tolerance [--start --end]` — running-tolerance window.
 - `health bp add --systolic <n> --diastolic <n> --pulse <n> [--at <iso>] [--note <s>]`
   `[--preview | --confirm <token>]` — **GATED write** (action `add_blood_pressure`,
-  default consent deny). Bare = preview (mints a confirm token; nothing written).
+  default consent ask). Bare = preview (mints a confirm token; nothing written).
   USER-INITIATED ONLY: pass only values the user stated; never fabricate.
 - `health bp delete --version <v> --date <cdate> [--preview | --confirm <token> --echo <code>]`
   — **GATED, DESTRUCTIVE** (action `delete_blood_pressure`). Preview resolves &
@@ -276,14 +276,13 @@ user: "log my blood pressure: 118 over 76, pulse 58"
 Ranges (the CLI validates): systolic 70-260, diastolic 40-150, pulse 20-250. An
 out-of-range value is refused with a clear message — relay it and re-ask.
 
-> Note on this sub-phase (SP-6): you ALWAYS preview the user's real reading and
-> ask for approval — that part works normally. The actual live WRITE on
-> `--confirm` is currently restricted to a SYNTHETIC test reading (the
-> `[COACH-TEST]` + 120/80/60 guard; `--allow-real` is OFF), so a real reading's
-> confirm is refused with a clear message. When that happens, tell the user
-> their reading was NOT written to Garmin (don't pretend it was, don't fabricate);
-> the preview already showed them exactly what would be logged. The gate
-> (preview→confirm) + consent (default deny) are the production safety.
+> PRODUCTION: you log the user's REAL reading. ALWAYS preview it first, QUOTE
+> the exact systolic/diastolic/pulse back to the user, and only on explicit
+> approval run `--confirm` (the live write). NEVER fabricate a reading — pass
+> ONLY the numbers the user explicitly stated (the CLI requires
+> --systolic/--diastolic/--pulse). The gate (preview→confirm) + consent
+> (default ask) + audit are the production safety; `delete_blood_pressure` keeps
+> its own-record provenance guard.
 
 ## Ask for symptoms when data suggests strain
 

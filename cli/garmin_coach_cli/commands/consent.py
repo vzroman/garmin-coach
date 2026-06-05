@@ -18,8 +18,10 @@ Subcommands:
     consent quiet-hours show
     consent reset
 
-Defaults (§1.5): all writes `ask`; data/gear/blood-pressure/weigh-in `deny`;
-destructive actions listed; automatic_writes_enabled=false.
+Defaults (production): all fine-grained coach write actions `ask` (preview->
+confirm; never silent); coarse legacy keys (write_data/write_gear/
+write_blood_pressure/write_weigh_in) `deny` for back-compat; raw_write `deny`;
+destructive actions listed (always need echo); automatic_writes_enabled=false.
 """
 
 from __future__ import annotations
@@ -42,33 +44,35 @@ WRITE_ACTIONS = {
     "upload_workout": "ask",
     "delete_workout": "ask",
     "apply_window": "ask",
-    # Non-training writes default DENY (the coach has no business touching them).
+    # Production: all coach write classes default ASK (preview->confirm; the
+    # agent can NEVER write silently; destructive ALSO needs the human-echo code).
     # Coarse legacy keys (kept for back-compat: knowledge docs + tests + any
-    # caller that still reasons over the broad class). Phase 3 adds fine-grained
-    # actions below; the coarse keys stay deny and are NOT removed.
+    # caller that still reasons over the broad class) stay DENY and are NOT
+    # removed — the fine-grained actions below are the ones the gate consults.
     "write_data": "deny",
     "write_gear": "deny",
     "write_blood_pressure": "deny",
     "write_weigh_in": "deny",
-    # --- Phase 3 fine-grained write actions (SP-0) — all default DENY ----- #
+    # --- Fine-grained write actions (SP-0) — production default ASK -------- #
     # Activity stewardship (S23/S35).
-    "edit_activity": "deny",
-    "create_activity": "deny",
-    "delete_activity": "deny",
+    "edit_activity": "ask",
+    "create_activity": "ask",
+    "delete_activity": "ask",
     # Gear management (S22).
-    "attach_gear": "deny",
-    "remove_gear": "deny",
-    "set_gear_default": "deny",
+    "attach_gear": "ask",
+    "remove_gear": "ask",
+    "set_gear_default": "ask",
     # Body metrics (S20/S21).
-    "add_hydration": "deny",
-    "add_weigh_in": "deny",
-    "delete_weigh_in": "deny",
-    "add_body_composition": "deny",
-    # Blood pressure (S19) — most sensitive health write.
-    "add_blood_pressure": "deny",
-    "delete_blood_pressure": "deny",
+    "add_hydration": "ask",
+    "add_weigh_in": "ask",
+    "delete_weigh_in": "ask",
+    "add_body_composition": "ask",
+    # Blood pressure (S19) — most sensitive health write (agent still must be
+    # GIVEN the numbers; it never fabricates a reading).
+    "add_blood_pressure": "ask",
+    "delete_blood_pressure": "ask",
     # File import (archive).
-    "import_file": "deny",
+    "import_file": "ask",
     # --- Phase 4 raw-endpoint write (S31, SP-0) ------------------------- #
     # An arbitrary undocumented raw write (raw propose-write). Default DENY and
     # DESTRUCTIVE: an arbitrary endpoint has no safe synthetic-marker convention
@@ -94,7 +98,7 @@ DESTRUCTIVE_ACTIONS = [
 
 
 def default_consent() -> dict[str, Any]:
-    """The §1.5 default consent matrix (writes ask; data/gear/bp/weigh-in deny)."""
+    """The default consent matrix (all coach writes ask; coarse legacy + raw_write deny)."""
     return {
         **memstore.common_header(
             produced_by="garmin-consent",
@@ -380,7 +384,8 @@ def cmd_reset(args: Any) -> dict[str, Any]:
          "destructive_actions": consent["destructive_actions"],
          "automatic_writes_enabled": consent["automatic_writes_enabled"],
          "quiet_hours": consent["quiet_hours"]},
-        warnings=["consent reset to defaults (writes=ask; data/gear/bp/weigh-in=deny)"],
+        warnings=["consent reset to defaults (all coach writes=ask; coarse legacy "
+                  "keys + raw_write=deny)"],
         source="local")
 
 

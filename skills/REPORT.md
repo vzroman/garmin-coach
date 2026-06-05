@@ -2985,3 +2985,53 @@ reported sha == disk sha, both valid `XML 1.0 document` starting with `<` (NOT
 Temp export files cleaned from `/tmp` afterward. Masking fallback confirmed gone
 in both callers (hard `isinstance` check, fail-closed). No account mutation; no
 token contents printed.
+
+## Production-hardening — workout-delete provenance fix (Developer)
+
+CRITICAL safety regression fixed: `gcoach workout delete` (template delete) had
+lost its only guard when the `[COACH-TEST]` test-prefix guard was removed, with
+no provenance replacement — the coach could delete a PRE-EXISTING NON-coach
+template (terminal, reversible:false). This restores the PRESERVE invariant.
+
+Fix (mirrors the proven `activity._created_activity_ids` provenance pattern):
+- Added `workout._created_workout_ids(account)` (workout.py:950) — the set of
+  workoutIds with a prior `upload_workout` audit event for the account (the only
+  path by which the coach creates a template; field `garmin_workout_id`).
+- Enforced in `cmd_delete` (workout.py:1006) AFTER `get_workout_by_id` (so the
+  real name is shown) and BEFORE the preview/confirm split — so it fires at BOTH
+  preview (no token can be minted for a non-coach template) AND confirm (a
+  forged/old valid token + correct echo still can't slip through). Refusal kind:
+  `errors.BadInputError`, message style matching activity's provenance refusal.
+- Updated the stale `cmd_delete` docstring (workout.py:974) from the
+  `[COACH-TEST]` requirement to the provenance-guard description.
+
+Tests (cli/tests/test_workout_write.py):
+- Reverted `test_delete_real_name_allowed_through_gate` — the real-NAMED
+  allow-path template now has an `upload_workout` audit record (provenance), so
+  it CAN be deleted through the full gate (proving the gate keys on provenance,
+  not the name). `_seed` now seeds provenance by default; added `_seed_provenance`.
+- Added `test_delete_pre_existing_non_coach_template_refused` — a template with
+  NO upload_workout record is REFUSED at preview AND refused even with a
+  freshly-minted valid token + correct echo (mirrors the activity steward tests).
+- Fixed the stale module header comment (the `[COACH-TEST]` prefix guard line).
+
+Dead-call cleanup (no behavior change; these were already no-ops):
+- Removed the now-dead `_enforce_synthetic` def + its two call-sites in body.py.
+- Removed the dead never-called no-op defs `_enforce_test_prefix` (workout.py,
+  activity.py) and `_enforce_bp_synthetic_write` (health.py) so the code no
+  longer implies a guard that does not run.
+
+Verify:
+- Redeployed (`deploy.sh --cli` + `install_cli.sh`); authoritative container
+  pytest GREEN: 580 passed (was 579; +1 new refusal test). No regressions.
+- LIVE refusal proof (NON-destructive PREVIEW only): real pre-existing non-coach
+  template `1140379460` ('Sprinter Cardio Challenge', no upload_workout record)
+  → `workout delete --preview` REFUSED (exit 2, bad_input): "refusing to delete
+  workout 1140379460 ('Sprinter Cardio Challenge'): it was NOT created by the
+  coach (no upload_workout audit record)."
+- LIVE allow round-trip (cleaned up): uploaded real-named 'DevFix Roundtrip Easy
+  30min' (preview→confirm → workoutId 1590463182, upload_workout audited →
+  provenance), then `workout delete` (preview→confirm+echo) succeeded; template
+  list returned to baseline 11 (before==after; round-trip id absent).
+- `gate.py` confirmed BYTE-UNCHANGED (empty git diff). Other provenance guards,
+  consent defaults, and real-write enablement untouched.

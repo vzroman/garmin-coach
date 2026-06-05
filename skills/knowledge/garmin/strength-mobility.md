@@ -98,5 +98,5 @@ is `create_manual_activity` and is **only** done when the user explicitly asks �
 it is a gated write (SP-7), never automatic.
 
 All drafts are OFFLINE. Any actual upload/schedule reuses the existing,
-already-proven gated workout path (`[COACH-TEST]`, far-future test week,
-preview→confirm) — there is NO new write surface for strength/multi-sport.
+already-proven gated workout path (real names + real dates, preview→confirm) —
+there is NO new write surface for strength/multi-sport.

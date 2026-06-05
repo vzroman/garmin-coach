@@ -464,21 +464,17 @@ def _match_scheduled(args: Any, client: Any, start_local: str | None) -> tuple[d
 #
 # Every mutating path is dry-run by default (gate.resolve_write_mode), goes
 # preview -> confirm (single-use token; delete also requires the human-echo
-# code), and writes an audit event. Two test-artifact disciplines mirror the
-# workout SP-C/D + body SP-5 guards:
+# code), and writes an audit event. PRODUCTION: real activity names are allowed
+# for create-manual / rename / retype / delete. Safety is the gate +
+# consent(ask) + audit + the preview SHOWING the real object, plus:
 #
-#   - [COACH-TEST] NAME GUARD (create-manual / rename / retype): we only ever
-#     create or mutate an activity whose name marks it as a synthetic test
-#     artifact. Garmin REJECTS future-dated activities, so the synthetic marker
-#     is the `[COACH-TEST]` NAME (not a far-future date). --allow-real is
-#     accepted but INERT here (never relaxes the guard).
-#
-#   - PROVENANCE GUARD (delete): we refuse to delete ANY activity we did not
-#     create ourselves. Provenance is proven from the audit log (a create_activity
-#     event whose garmin_object_id == this activityId). The account's 433 REAL
-#     activities have no such create event, so each is REFUSED — even with
-#     --allow-real (which is INERT here). The preview RESOLVES & SHOWS the
-#     activity (name/sport/date) before any delete.
+#   - PROVENANCE GUARD (delete — REAL safety, preserved): we refuse to delete
+#     ANY activity we did not create ourselves. Provenance is proven from the
+#     audit log (a create_activity / import_file event whose garmin_object_id ==
+#     this activityId). Pre-existing real activities have no such create event,
+#     so each is REFUSED. The preview RESOLVES & SHOWS the activity
+#     (name/sport/date) before any delete. `--allow-real` is a vestigial
+#     accepted no-op (kept for back-compat).
 
 import hashlib as _hashlib
 import json as _json
@@ -496,20 +492,6 @@ _IMPORT_EXTS = {"fit", "gpx", "tcx"}
 def _digest(obj: Any) -> str:
     canon = _json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return _hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
-
-
-def _enforce_test_prefix(name: str, args: Any, op: str) -> None:
-    """Hard guard: SP-7 only ever creates/mutates `[COACH-TEST]` activities.
-
-    `--allow-real` is accepted but INERT here; it never relaxes the guard.
-    """
-    if (name or "").startswith(TEST_PREFIX):
-        return
-    raise errors.BadInputError(
-        f"refusing to {op} an activity whose name does not start with "
-        f"'{TEST_PREFIX}': {name!r}. SP-7 only ever creates/mutates synthetic "
-        f"test artifacts; this protects the account's 433 real activities. "
-        f"(--allow-real is inert in this sub-phase.)")
 
 
 def _norm_activity(a: dict[str, Any]) -> dict[str, Any]:
@@ -735,9 +717,6 @@ def cmd_create_manual(args: Any) -> dict[str, Any]:
     if "T" not in start:
         start = f"{start}T08:00:00.000"
 
-    # [COACH-TEST] name guard (synthetic-only during testing).
-    _enforce_test_prefix(name, args, "create")
-
     account = args.account
     action = "create_activity"
     digest = _digest({"name": name, "sport": sport, "start": start,
@@ -745,7 +724,7 @@ def cmd_create_manual(args: Any) -> dict[str, Any]:
     gate_payload = {"name": name, "sport": sport, "start": start, "digest": digest}
     preview = {"name": name, "sport": sport, "start": start, "tz": tz,
                "duration_min": duration_min, "distance_km": distance_km,
-               "is_test_artifact": True}
+               "is_test_artifact": str(name or "").startswith(TEST_PREFIX)}
 
     consent = consent_cmd.load_consent()
     mode = gate.resolve_write_mode(getattr(args, "preview", False), getattr(args, "confirm", None))
@@ -783,14 +762,15 @@ def cmd_create_manual(args: Any) -> dict[str, Any]:
         "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
         "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
         "result": "ok" if new_id is not None else "created_no_id",
-        "is_test_artifact": True,
+        "is_test_artifact": str(name or "").startswith(TEST_PREFIX),
         "undo": {"command": (f"gcoach activity delete --id {new_id} "
                              f"--preview   # then --confirm <tok> --echo <code>"),
                  "reversible": True},
     })
 
     data = {"mode": "confirm", "activityId": new_id, "name": name, "sport": sport,
-            "start": start, "is_test_artifact": True, "audited": True}
+            "start": start, "is_test_artifact": str(name or "").startswith(TEST_PREFIX),
+            "audited": True}
     return success_envelope("activity create-manual", account, data,
                             params={"mode": "confirm"}, warnings=warnings)
 
@@ -836,10 +816,6 @@ def cmd_rename(args: Any) -> dict[str, Any]:
     if current is None:
         raise errors.NotFoundError(f"activity {aid} not found; nothing to rename")
     current_name = current.get("activityName")
-    # Guard: only rename an activity that IS a synthetic test artifact.
-    _enforce_test_prefix(current_name, args, "rename")
-    # And the NEW name must also stay a test artifact.
-    _enforce_test_prefix(new_name, args, "rename to")
 
     gate_payload = {"activity_id": aid, "field": "name", "new_value": new_name}
     preview = {"activityId": aid, "field": "name", "current_name": current_name,
@@ -870,7 +846,8 @@ def cmd_rename(args: Any) -> dict[str, Any]:
         "confirm_token": token,
         "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
         "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
-        "result": "ok", "is_test_artifact": True,
+        "result": "ok",
+        "is_test_artifact": str(new_name or "").startswith(TEST_PREFIX),
         "field": "name", "old_value": current_name, "new_value": new_name,
         "undo": {"command": (f"gcoach activity rename --id {aid} "
                              f"--name {current_name!r} --preview"),
@@ -910,8 +887,6 @@ def cmd_retype(args: Any) -> dict[str, Any]:
         raise errors.NotFoundError(f"activity {aid} not found; nothing to retype")
     current_name = current.get("activityName")
     current_type = _sport(current)
-    # Guard: only retype a synthetic test activity.
-    _enforce_test_prefix(current_name, args, "retype")
 
     type_dto = _resolve_type(client, account, new_type)
 
@@ -945,7 +920,8 @@ def cmd_retype(args: Any) -> dict[str, Any]:
         "sport": new_type, "confirm_token": token,
         "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
         "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
-        "result": "ok", "is_test_artifact": True,
+        "result": "ok",
+        "is_test_artifact": str(current_name or "").startswith(TEST_PREFIX),
         "field": "type", "old_value": current_type, "new_value": new_type,
         "undo": {"command": (f"gcoach activity retype --id {aid} "
                              f"--type {current_type} --preview"),
@@ -964,12 +940,11 @@ def cmd_delete(args: Any) -> dict[str, Any]:
     """gcoach activity delete --id [--preview | --confirm <token> --echo <code>].
 
     DESTRUCTIVE (delete_activity). Resolves NOW (both modes) to SHOW the activity
-    AND enforce TWO independent guards (both required): (1) the [COACH-TEST] NAME
-    guard on the RESOLVED LIVE name, and (2) the PROVENANCE guard (a create_activity
-    audit event). The account's 433 real activities are therefore each REFUSED —
-    even with --allow-real (INERT), and even if a create_activity audit event were
-    FORGED, because their live name is not [COACH-TEST]. preview mints a token +
-    echo; confirm deletes via delete_activity and audits (reversible:false).
+    AND enforce the PROVENANCE guard (REAL safety, preserved): only an activity
+    the coach CREATED (a prior create_activity / import_file audit event) may be
+    deleted. Pre-existing real activities have no such event, so each is REFUSED
+    even with a valid token + echo. preview mints a token + echo; confirm deletes
+    via delete_activity and audits (reversible:false).
     """
     aid = getattr(args, "id", None)
     if aid is None:
@@ -989,23 +964,18 @@ def cmd_delete(args: Any) -> dict[str, Any]:
     resolved_sport = _sport(current)
     resolved_start = current.get("startTimeLocal")
 
-    # [COACH-TEST] NAME GUARD (defense in depth, SP-7 fix): regardless of audit
-    # provenance, refuse to delete unless the RESOLVED LIVE name marks it as a
-    # synthetic test artifact. This makes name+provenance BOTH required, so even
-    # a FORGED create_activity audit event for a real activity (e.g. "Custom" /
-    # "hiit") cannot make it deletable. (--allow-real is inert in this sub-phase.)
-    _enforce_test_prefix(resolved_name, args, "delete")
-
-    # PROVENANCE GUARD: only delete an activity WE created.
+    # PROVENANCE GUARD (REAL safety, preserved): only delete an activity WE
+    # created (a prior create_activity / import_file audit event). A pre-existing
+    # real activity has no such event, so it is REFUSED — the coach can NEVER
+    # delete an activity it did not create, even with a valid token + echo.
     ours = aid in _created_activity_ids(account)
     if not ours:
-        # --allow-real is INERT here (never relaxes the guard in this sub-phase).
         raise errors.BadInputError(
             f"refusing to delete activity {aid} ({resolved_name!r}, {resolved_sport} "
             f"on {resolved_start}): it was NOT created by the coach (no "
-            f"create_activity audit record). Only synthetic [COACH-TEST] activities "
-            f"we created may be deleted; this protects the account's 433 real "
-            f"activities. (--allow-real is inert in this sub-phase.)")
+            f"create_activity/import_file audit record). Only activities the coach "
+            f"created may be deleted; this protects the account's pre-existing real "
+            f"activities.")
 
     gate_payload = {"activity_id": aid, "resolved_name": resolved_name}
 
@@ -1127,7 +1097,7 @@ def _cmd_archive(args: Any, *, method: str, label: str) -> dict[str, Any]:
         "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
         "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
         "result": "ok" if new_id is not None else "imported_no_id",
-        "is_test_artifact": True, "method": method,
+        "is_test_artifact": False, "method": method,
         "undo": {"command": (f"gcoach activity delete --id {new_id} --preview"
                              if new_id is not None else None),
                  "reversible": new_id is not None},
@@ -1524,7 +1494,7 @@ def _add_gate_flags(p: Any, destructive: bool = False) -> None:
     if destructive:
         p.add_argument("--echo", default=None, help="human-echo code shown in the destructive preview")
     p.add_argument("--allow-real", dest="allow_real", action="store_true",
-                   help="(INERT in this sub-phase) reserved; never relaxes the synthetic/provenance guard")
+                   help="(vestigial no-op; accepted for back-compat — no longer required)")
 
 
 def _dispatch_activity(args: Any) -> dict[str, Any]:

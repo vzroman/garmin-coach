@@ -11,18 +11,17 @@ GATED WRITES (preview -> confirm token (+echo for remove), audited + undo):
     gear attach      --uuid --activity-id              (attach_gear)
     gear remove      --uuid --activity-id   DESTRUCTIVE ✦  (remove_gear)
 
-WHY GEAR WRITES ARE MOCK-ONLY (no live probe) — per Phase-3 plan §5/§7:
-    The account has ZERO gear, and the garminconnect library exposes NO
-    gear-CREATE method (it has get_gear/get_gear_stats/get_gear_defaults/
-    set_gear_default/get_gear_activities/add_gear_to_activity/
-    remove_gear_from_activity — but nothing to CREATE a gear item). Every gear
-    WRITE (set-default / attach / remove) therefore needs an EXISTING gearUUID,
-    which we cannot manufacture without polluting the real account with real
-    gear. We will NOT create real gear. So the gear write PATHS (gate flow,
-    fingerprint identity, audit, undo, destructive echo on remove) are proven by
-    MOCK unit tests against a FakeGarmin (cli/tests/test_gear.py), and the reads
-    are proven live ("no gear registered"). This is documented in the SKILL.md
-    and the SP-7 REPORT.md.
+GEAR WRITES ARE PRODUCTION-ENABLED (real writes allowed; gate + consent apply):
+    Real gear writes (set-default / attach / remove) go through the same
+    preview -> confirm token gate + consent(ask) + audit as every other write;
+    `--allow-real` is a vestigial accepted no-op. NOTE (library constraint, not
+    a test guard): the garminconnect library exposes NO gear-CREATE method (it
+    has get_gear/get_gear_stats/get_gear_defaults/set_gear_default/
+    get_gear_activities/add_gear_to_activity/remove_gear_from_activity — but
+    nothing to CREATE a gear item), and this account currently has ZERO gear, so
+    a gear write needs an EXISTING gearUUID. The write PATHS (gate flow,
+    fingerprint identity, audit, undo, destructive echo on remove) are also
+    covered by unit tests against a FakeGarmin (cli/tests/test_gear.py).
 
 SAFETY: every write is dry-run by default (gate.resolve_write_mode), goes
 preview -> confirm (remove also requires the human-echo code), and is audited
@@ -387,7 +386,7 @@ def _add_gate_flags(p: Any, destructive: bool = False) -> None:
     if destructive:
         p.add_argument("--echo", default=None, help="human-echo code shown in the destructive preview")
     p.add_argument("--allow-real", dest="allow_real", action="store_true",
-                   help="(INERT in this sub-phase) reserved")
+                   help="(vestigial no-op; accepted for back-compat — no longer required)")
 
 
 def _dispatch(args: Any) -> dict[str, Any]:

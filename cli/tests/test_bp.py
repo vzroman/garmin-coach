@@ -144,36 +144,40 @@ def test_add_range_validation_refuses_out_of_range(fake):
 # ------------------------------ synthetic guard -------------------------- #
 
 
-def test_preview_real_reading_allowed_but_flagged(fake):
-    # PREVIEW of a real-looking reading is ALLOWED (writes nothing) so the coach
-    # can show the user + ask approval — but it is flagged not-synthetic + warned.
+def test_preview_real_reading_allowed_and_flagged_real(fake):
+    # PREVIEW of a real reading is ALLOWED (writes nothing) so the coach can show
+    # the user + ask approval. In production it is flagged not-synthetic (no
+    # refusal warning — the confirm WILL write a real reading on approval).
     env = health.cmd_bp_add(_args(systolic=118, diastolic=76, pulse=58,
                                   at=NOW_AT, note="evening cuff", preview=True))
     assert env["data"]["mode"] == "preview"
     assert env["data"]["is_synthetic_test"] is False
-    assert any("synthetic-write guard" in w for w in env["warnings"])
+    assert not any("synthetic-write guard" in w for w in env["warnings"])
     assert not any(c[0] == "set_blood_pressure" for c in fake.calls)
-    assert fake.readings == {}  # nothing written
+    assert fake.readings == {}  # preview writes nothing
 
 
-def test_synthetic_write_guard_refuses_real_on_confirm(fake):
-    # The WRITE (confirm) of a real-looking reading is REFUSED even with a valid
-    # token, and even with --allow-real (INERT). No reading is written.
+def test_real_reading_written_on_confirm(fake):
+    """PRODUCTION: a REAL blood-pressure reading is logged on confirm with a
+    valid token (no synthetic-only restriction). The agent still must be GIVEN
+    the numbers — cmd_bp_add requires explicit --systolic/--diastolic/--pulse."""
     prev = health.cmd_bp_add(_args(systolic=118, diastolic=76, pulse=58,
                                    at=NOW_AT, note="evening cuff", preview=True))
     token = prev["data"]["confirm_token"]
-    with pytest.raises(errors.BadInputError, match="SYNTHETIC"):
+    out = health.cmd_bp_add(_args(systolic=118, diastolic=76, pulse=58, at=NOW_AT,
+                                  note="evening cuff", confirm=token))
+    assert out["data"]["mode"] == "confirm"
+    assert out["data"]["systolic"] == 118
+    assert out["data"]["is_test_artifact"] is False
+    assert any(c[0] == "set_blood_pressure" for c in fake.calls)
+    assert len(fake.readings) == 1
+
+
+def test_real_reading_tokenless_confirm_refused(fake):
+    """A real reading still cannot be written without a valid token."""
+    with pytest.raises(gate.GateError):
         health.cmd_bp_add(_args(systolic=118, diastolic=76, pulse=58, at=NOW_AT,
-                                note="evening cuff", confirm=token))
-    assert not any(c[0] == "set_blood_pressure" for c in fake.calls)
-    assert fake.readings == {}
-    # marker present but NON-canonical vitals -> still refused at write
-    prev2 = health.cmd_bp_add(_args(systolic=135, diastolic=88, pulse=72,
-                                    at=NOW_AT, note=TEST_NOTE, preview=True))
-    with pytest.raises(errors.BadInputError, match="SYNTHETIC"):
-        health.cmd_bp_add(_args(systolic=135, diastolic=88, pulse=72, at=NOW_AT,
-                                note=TEST_NOTE, confirm=prev2["data"]["confirm_token"],
-                                allow_real=True))
+                                note="evening cuff", confirm="bogus-token"))
     assert fake.readings == {}
 
 

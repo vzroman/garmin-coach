@@ -57,22 +57,17 @@ from ..jsonio import success_envelope
 
 HEALTH_DIR = "health"
 
-# --- BP write synthetic-test discipline (the [COACH-TEST] analogue) --------- #
+# --- BP write discipline (PRODUCTION) --------------------------------------- #
 #
 # Blood pressure is the MOST SENSITIVE health write and is USER-INITIATED ONLY:
 # the agent/skill must NEVER invent a reading — it only logs values the user
-# explicitly states. During write-TESTING we additionally require a clearly-
-# SYNTHETIC reading so a test can never look like a real clinical log:
-#   - a note containing the [COACH-TEST] marker (the unmistakable synthetic
-#     stamp, same convention as the workout calendar), AND
-#   - the canonical synthetic vitals 120/80 pulse 60.
-# A real-looking reading (no marker / different vitals) is REFUSED unless
-# --allow-real, which stays OFF (inert) in this sub-phase.
+# explicitly states (cmd_bp_add requires --systolic/--diastolic/--pulse). A REAL
+# reading is allowed; safety is the gate + consent(ask) + audit + the preview
+# SHOWING the exact reading before any write, and the PROVENANCE guard on delete.
 #
-# NOTE (from SP-5): Garmin REJECTS future-dated health entries, so — unlike the
-# workout calendar's far-future 2035 marker — the synthetic marker here is the
-# [COACH-TEST] note + the canonical vitals + immediate deletion + empty-account
-# verification, NOT a far-future date. We use a recent/now timestamp.
+# The constants + _is_synthetic_bp below are now INFORMATIONAL ONLY: they let the
+# audit/preview tag an obviously-synthetic test reading (the [COACH-TEST] note +
+# canonical 120/80/60) as is_test_artifact. They DO NOT gate any real write.
 COACH_TEST_MARKER = "[COACH-TEST]"
 SYNTH_SYSTOLIC = 120
 SYNTH_DIASTOLIC = 80
@@ -709,37 +704,6 @@ def _is_synthetic_bp(systolic: int, diastolic: int, pulse: int, note: str | None
     return has_marker and canonical
 
 
-def _enforce_bp_synthetic_write(systolic: int, diastolic: int, pulse: int,
-                                note: str | None, args: Any) -> None:
-    """The BP analogue of the [COACH-TEST] guard — enforced at the WRITE (confirm).
-
-    During write-testing only an obviously-SYNTHETIC reading may actually be
-    WRITTEN: the note MUST carry the [COACH-TEST] marker AND the vitals MUST be
-    the canonical synthetic 120/80 pulse 60. This makes a written test reading
-    impossible to confuse with a real clinical log, and guards the (empty) real
-    BP account against an accidental real write. A real-looking reading is
-    REFUSED unless --allow-real, which is INERT (OFF) in this sub-phase — so a
-    real BP can never be written during testing.
-
-    NOTE: this is enforced only when CONFIRMING (the actual mutation). PREVIEW of
-    a real reading is allowed (it writes nothing) so the coach can still SHOW the
-    user the reading and ask for approval — the gate (preview->confirm) + consent
-    (default deny) remain the production safety; this guard is the test-only
-    belt-and-suspenders on the irreversible write.
-    """
-    if _is_synthetic_bp(systolic, diastolic, pulse, note):
-        return
-    # --allow-real is accepted for forward-compat but INERT here: still refused.
-    raise errors.BadInputError(
-        f"refusing to WRITE blood pressure: only a SYNTHETIC test reading may be "
-        f"written during BP write-testing — the note must contain "
-        f"'{COACH_TEST_MARKER}' AND the vitals must be the canonical synthetic "
-        f"{SYNTH_SYSTOLIC}/{SYNTH_DIASTOLIC} pulse {SYNTH_PULSE} (got "
-        f"{systolic}/{diastolic} pulse {pulse}, note={note!r}). This guards the "
-        f"real account against an accidental real BP log. (--allow-real is inert "
-        f"in this sub-phase.)")
-
-
 def _bp_measurements(payload: Any) -> list[dict[str, Any]]:
     """Flatten every BP measurement from a get_blood_pressure payload.
 
@@ -808,11 +772,11 @@ def cmd_bp_add(args: Any) -> dict[str, Any]:
     NON-destructive (action add_blood_pressure).
 
     USER-INITIATED ONLY: the agent must pass values the USER explicitly stated;
-    it must NEVER invent a reading. Ranges validated locally. Synthetic guard
-    enforced for testing (the [COACH-TEST] note + canonical 120/80/60) unless
-    --allow-real (OFF). preview shows the reading + mints a token (no write).
-    confirm verifies the token, adds the reading, CAPTURES the returned version,
-    and audits it (garmin_object_id = version, undo = bp delete, reversible).
+    it must NEVER invent a reading (enforced — --systolic/--diastolic/--pulse are
+    required). Ranges validated locally. PRODUCTION: a REAL reading is allowed.
+    preview shows the reading + mints a token (no write). confirm verifies the
+    token, adds the reading, CAPTURES the returned version, and audits it
+    (garmin_object_id = version, undo = bp delete, reversible).
     """
     systolic = getattr(args, "systolic", None)
     diastolic = getattr(args, "diastolic", None)
@@ -843,14 +807,6 @@ def cmd_bp_add(args: Any) -> dict[str, Any]:
         if decision["decision"] == "deny":
             raise gate.ConsentDeniedError(decision["reason"])
         warnings: list[str] = []
-        if not synthetic:
-            # PREVIEW writes nothing; surface that the confirm WILL be refused in
-            # this sub-phase (test-only synthetic-write guard), so the coach can
-            # still SHOW the user the reading + ask approval honestly.
-            warnings.append(
-                "this is a REAL-looking reading; the actual write is refused in "
-                "this sub-phase (synthetic-write guard) — preview/approval only, "
-                "no live write will occur on --confirm")
         minted = gate.mint_token(action, account, gate_payload, destructive=False, preview=preview)
         data = {"mode": "preview", "action": action, "summary": preview,
                 "is_synthetic_test": synthetic,
@@ -864,10 +820,6 @@ def cmd_bp_add(args: Any) -> dict[str, Any]:
 
     token = getattr(args, "confirm")
     gate.verify_and_consume(token, action, account, gate_payload, consent, echo=None)
-
-    # WRITE-time synthetic guard: only a synthetic test reading is actually
-    # written in this sub-phase (the gate already verified the token).
-    _enforce_bp_synthetic_write(systolic, diastolic, pulse, note, args)
 
     client = _client(args)
     resp = client.set_blood_pressure(systolic, diastolic, pulse,
@@ -890,7 +842,7 @@ def cmd_bp_add(args: Any) -> dict[str, Any]:
         "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
         "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
         "result": "ok" if version is not None else "added_no_version",
-        "is_test_artifact": True,
+        "is_test_artifact": synthetic,
         "systolic": systolic, "diastolic": diastolic, "pulse": pulse,
         "timestamp": ts_iso, "note": note,
         "undo": {"command": (f"gcoach health bp delete --version {version} "
@@ -901,8 +853,8 @@ def cmd_bp_add(args: Any) -> dict[str, Any]:
     data = {"mode": "confirm", "version": version,
             "systolic": systolic, "diastolic": diastolic, "pulse": pulse,
             "date": cdate, "timestamp": ts_iso, "note": note,
-            "is_test_artifact": True, "audited": True,
-            "cleanup_hint": f"delete the synthetic reading via: health bp delete --version {version} --date {cdate}"}
+            "is_test_artifact": synthetic, "audited": True,
+            "cleanup_hint": f"delete this reading via: health bp delete --version {version} --date {cdate}"}
     return success_envelope("health bp add", account, data,
                             params={"mode": "confirm"}, warnings=warnings)
 
@@ -916,9 +868,10 @@ def cmd_bp_delete(args: Any) -> dict[str, Any]:
     DESTRUCTIVE (action delete_blood_pressure).
 
     Preview RESOLVES & SHOWS the reading (systolic/diastolic/pulse/date) before
-    any delete + mints a token + echo. PROVENANCE GUARD: refuses to delete a
-    reading we did NOT add (provenance via the audit log) — so any real BP the
-    user later logs is REFUSED. --allow-real is accepted but INERT here.
+    any delete + mints a token + echo. PROVENANCE GUARD (REAL safety, preserved):
+    refuses to delete a reading we did NOT add (provenance via the audit log) —
+    so any real BP the user logged is REFUSED. `--allow-real` is a vestigial
+    accepted no-op.
     """
     version = getattr(args, "version", None)
     date_arg = getattr(args, "date", None)
@@ -946,13 +899,12 @@ def cmd_bp_delete(args: Any) -> dict[str, Any]:
     # PROVENANCE GUARD: only delete a reading WE added.
     ours = version in _added_bp_versions(account)
     if not ours:
-        # --allow-real is INERT here (never relaxes the guard in this sub-phase).
         raise errors.BadInputError(
             f"refusing to delete blood-pressure reading version {version} "
             f"({resolved['systolic']}/{resolved['diastolic']} pulse {resolved['pulse']} "
             f"on {cdate}): it was NOT added by the coach (no add_blood_pressure "
-            f"audit record). Only synthetic test readings we created may be "
-            f"deleted; this protects any real BP the user logs.")
+            f"audit record). Only readings the coach added may be deleted; this "
+            f"protects any real BP the user logged.")
 
     gate_payload = {"version": version, "resolved_date": cdate}
 
@@ -983,7 +935,7 @@ def cmd_bp_delete(args: Any) -> dict[str, Any]:
         "confirm_token": token,
         "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
         "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
-        "result": "deleted", "is_test_artifact": True,
+        "result": "deleted", "is_test_artifact": False,
         "systolic": resolved["systolic"], "diastolic": resolved["diastolic"],
         "pulse": resolved["pulse"],
         "undo": {"command": None, "reversible": False},  # delete is terminal
@@ -1004,7 +956,7 @@ def _add_bp_gate_flags(p: Any, destructive: bool = False) -> None:
     if destructive:
         p.add_argument("--echo", default=None, help="human-echo code shown in the destructive preview")
     p.add_argument("--allow-real", dest="allow_real", action="store_true",
-                   help="(INERT/OFF in this sub-phase) reserved; never relaxes the synthetic/provenance guard")
+                   help="(vestigial no-op; accepted for back-compat — no longer required)")
 
 
 def register(subparsers: Any, common: Any = None) -> dict[str, Any]:
@@ -1043,7 +995,7 @@ def register(subparsers: Any, common: Any = None) -> dict[str, Any]:
     p_bpadd.add_argument("--diastolic", type=int, required=True, help="diastolic mmHg (40-150)")
     p_bpadd.add_argument("--pulse", type=int, required=True, help="pulse bpm (20-250)")
     p_bpadd.add_argument("--at", default=None, help="ISO-8601 timestamp (default now; Garmin rejects future dates)")
-    p_bpadd.add_argument("--note", default=None, help="note (must contain [COACH-TEST] for synthetic write-testing)")
+    p_bpadd.add_argument("--note", default=None, help="optional free-text note for the reading")
     _add_bp_gate_flags(p_bpadd)
     p_bpadd.set_defaults(_handler=cmd_bp_add, action=None)
 

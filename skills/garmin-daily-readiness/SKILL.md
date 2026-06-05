@@ -287,10 +287,10 @@ scheduled workout, map the readiness tier to an adaptation decision below.
 **CRITICAL guardrail — never auto-write the real "today".** For a REAL today this
 skill stays a DRAFT: it proposes the change and ASKS for approval. It does NOT
 call any `--confirm` and it does NOT auto-apply anything to the real calendar.
-One readiness reply is never standing approval to mutate the schedule. (Live
-write-testing of the adaptation path uses ONLY `[COACH-TEST]` artifacts on the
-far-future test week via the builder's already-gated primitives — never the
-user's real today.)
+One readiness reply is never standing approval to mutate the schedule. When the
+user explicitly approves a specific change, the actual write goes through
+`garmin-workout-builder`'s gated preview→confirm flow on the REAL date — one
+action at a time, quoting the exact change first.
 
 ## Missing-data handling (CRITICAL for this account)
 
@@ -348,7 +348,7 @@ user's real today.)
   schedule change and ASK; do not call any `--confirm`. Garmin calendar changes
   go through `garmin-workout-builder`'s gated preview → explicit approval flow,
   one action at a time. A readiness reply is never standing approval to mutate
-  the schedule. Live write-testing uses ONLY `[COACH-TEST]` far-future artifacts.
+  the schedule. The actual write (on explicit approval) targets the REAL date.
 - Never print tokens or full PII. Use the masked identity only.
 - Don't design plans/workouts, review the whole week, or debrief completed runs
   here — hand off. We adapt only TODAY's already-scheduled session.

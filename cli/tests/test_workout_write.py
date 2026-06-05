@@ -10,7 +10,10 @@ network. We assert:
     §7.5 draft approved
   - delete preview RESOLVES + shows the workout; wrong/missing echo refused;
     correct token+echo deletes and audits (reversible:false)
-  - SP-C [COACH-TEST] prefix guard refuses non-test names on upload AND delete
+  - delete PROVENANCE guard (REAL safety, preserved): only a template the coach
+    UPLOADED (a prior upload_workout audit event) may be deleted; a pre-existing
+    NON-coach template is REFUSED at BOTH preview and confirm, even with a valid
+    token + correct echo
 """
 
 from __future__ import annotations
@@ -174,12 +177,32 @@ def test_upload_token_single_use(fake, tmp_path):
     assert len(fake.store) == 1  # replay did not create a second
 
 
-def test_upload_refuses_non_test_prefix(fake, tmp_path):
-    spec = _spec(name="My Real Marathon Plan")
+def test_upload_real_name_allowed_through_gate(fake, tmp_path):
+    """PRODUCTION: a REAL (non-[COACH-TEST]) workout name uploads through the
+    gate. Preview mints a token (no write); confirm with the valid token writes
+    the real template and audits it (is_test_artifact False)."""
+    spec = _spec(name="Easy Run 40min")
     spec["is_test_artifact"] = False
     spec_path = _write_spec(tmp_path, spec)
-    with pytest.raises(errors.BadInputError, match="COACH-TEST"):
-        workout.cmd_upload(_args(spec=spec_path, preview=True))
+    prev = workout.cmd_upload(_args(spec=spec_path, preview=True))
+    assert prev["data"]["mode"] == "preview"
+    assert fake.store == {}  # preview wrote nothing
+    token = prev["data"]["confirm_token"]
+    out = workout.cmd_upload(_args(spec=spec_path, confirm=token))
+    wid = out["data"]["workoutId"]
+    assert wid in fake.store
+    assert out["data"]["is_test_artifact"] is False
+    events = audit_cmd.query_events(action="upload_workout")
+    assert events and events[0]["garmin_workout_id"] == wid
+
+
+def test_upload_real_name_tokenless_confirm_refused(fake, tmp_path):
+    """A real-named upload still cannot write without a valid token."""
+    spec = _spec(name="Easy Run 40min")
+    spec["is_test_artifact"] = False
+    spec_path = _write_spec(tmp_path, spec)
+    with pytest.raises(gate.GateError):
+        workout.cmd_upload(_args(spec=spec_path, confirm="not-a-real-token"))
     assert fake.store == {}
 
 
@@ -206,11 +229,23 @@ def test_upload_marks_draft_approved(fake, tmp_path):
 # -------------------------------- delete -------------------------------- #
 
 
-def _seed(fake, name="[COACH-TEST] deadbeef easy run"):
+def _seed_provenance(account, wid):
+    """Seed an upload_workout audit event so the PROVENANCE guard sees this
+    workoutId as coach-created (the only path that makes a template deletable)."""
+    audit_cmd.append_event({
+        "action": "upload_workout", "account": account,
+        "garmin_workout_id": wid, "result": "ok",
+    })
+
+
+def _seed(fake, name="[COACH-TEST] deadbeef easy run", provenance=True,
+          account="default"):
     rec = {"workoutId": 1, "workoutName": name,
            "sportType": {"sportTypeKey": "running", "sportTypeId": 1},
            "estimatedDurationInSecs": 1800}
     fake.store[1] = rec
+    if provenance:
+        _seed_provenance(account, 1)
     return 1
 
 
@@ -257,11 +292,55 @@ def test_delete_confirm_deletes_and_audits(fake):
     assert events[0]["result"] == "deleted"
 
 
-def test_delete_refuses_non_test_prefix(fake):
-    _seed(fake, name="Someone Real Template")
-    with pytest.raises(errors.BadInputError, match="COACH-TEST"):
+def test_delete_real_name_allowed_through_gate(fake):
+    """PRODUCTION: a real-NAMED template the COACH uploaded (provenance present)
+    can be deleted through the full destructive gate (preview shows the real
+    object + mints token+echo; confirm needs BOTH). No [COACH-TEST] name
+    requirement remains — the gate keys on provenance, not the name."""
+    _seed(fake, name="Someone Real Template")  # provenance seeded by default
+    prev = workout.cmd_delete(_args(workout_id="1", preview=True))
+    assert prev["data"]["will_delete"]["name"] == "Someone Real Template"
+    assert 1 in fake.store  # preview deleted nothing
+    token = prev["data"]["confirm_token"]
+    echo = prev["data"]["echo_code"]
+    # still needs the echo code (destructive)
+    with pytest.raises(gate.GateError, match="echo code"):
+        workout.cmd_delete(_args(workout_id="1", confirm=token, echo=None))
+    assert 1 in fake.store
+    out = workout.cmd_delete(_args(workout_id="1", confirm=token, echo=echo))
+    assert out["data"]["deleted_workout_id"] == "1"
+    assert 1 not in fake.store
+
+
+def test_delete_pre_existing_non_coach_template_refused(fake):
+    """PROVENANCE GUARD (REAL safety, preserved): a pre-existing template the
+    coach did NOT upload (no upload_workout audit record) is NEVER deletable.
+
+    It is REFUSED at preview (so a token can't even be minted for it) AND
+    refused even with a freshly-minted token + correct echo (a forged/old token
+    can't slip through). Mirrors the activity steward provenance tests."""
+    # Seed a real template with NO upload_workout audit record (provenance=False).
+    _seed(fake, name="Someone Real Template", provenance=False)
+    assert "1" not in workout._created_workout_ids("default")
+
+    # Refused at preview (no token is minted).
+    with pytest.raises(errors.BadInputError, match="NOT created by the coach"):
         workout.cmd_delete(_args(workout_id="1", preview=True))
-    assert 1 in fake.store  # never touched
+    assert 1 in fake.store  # untouched
+    assert not any(c[0] == "delete_workout" for c in fake.calls)
+
+    # Even a freshly-minted, VALID token + correct echo (forged directly via the
+    # gate, bypassing the preview guard) cannot slip past the confirm-path guard:
+    # the provenance check fires AGAIN on confirm before any delete.
+    gate_payload = {"workout_id": "1", "resolved_name": "Someone Real Template"}
+    minted = gate.mint_token("delete_workout", "default", gate_payload,
+                             destructive=True,
+                             preview={"workoutId": 1, "name": "Someone Real Template"})
+    with pytest.raises(errors.BadInputError, match="NOT created by the coach"):
+        workout.cmd_delete(_args(workout_id="1", confirm=minted["token"],
+                                 echo=minted["echo_code"]))
+    assert 1 in fake.store  # still NOT deleted
+    assert not any(c[0] == "delete_workout" for c in fake.calls)
 
 
 def test_delete_unknown_id_refused(fake):
