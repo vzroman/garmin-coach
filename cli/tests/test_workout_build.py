@@ -247,6 +247,53 @@ def test_compile_cycling_power_shape():
     assert rec["zoneNumber"] == 2
 
 
+def test_compile_cycling_power_from_derived_ftp_zones():
+    """S34 workflow: FTP 216 W -> Coggan zones -> cycling power-target build."""
+    from garmin_coach_cli.commands import multisport
+    zones = {z["zone"]: z for z in multisport.derive_power_zones(216)}
+    z4, z2 = zones[4], zones[2]
+    spec = {
+        "sport": "cycling", "name": "FTP 4x5min @ Z4",
+        "steps": [
+            {"type": "warmup", "end": {"type": "time", "value": 600},
+             "target": {"type": "power.zone", "low": z2["low_w"], "high": z2["high_w"]}},
+            {"type": "repeat", "iterations": 4, "children": [
+                {"type": "interval", "end": {"type": "time", "value": 300},
+                 "target": {"type": "power.zone", "low": z4["low_w"], "high": z4["high_w"]}},
+                {"type": "recovery", "end": {"type": "time", "value": 180},
+                 "target": {"type": "no.target"}}]},
+            {"type": "cooldown", "end": {"type": "time", "value": 600},
+             "target": {"type": "no.target"}}],
+    }
+    result, _ = workout.compile_workout(spec)
+    errs, _ = workout.lint_payload(result)
+    assert errs == []
+    assert result["payload"]["sportType"]["sportTypeId"] == 2
+    interval = result["payload"]["workoutSegments"][0]["workoutSteps"][1]["workoutSteps"][0]
+    # Z4 of FTP216 = 197..227 W
+    assert interval["targetValueOne"] == 197.0 and interval["targetValueTwo"] == 227.0
+
+
+def test_compile_strength_circuit_fitness_equipment():
+    """S36 strength draft: a work/rest circuit modeled as fitness_equipment."""
+    spec = {
+        "sport": "fitness_equipment", "name": "Strength A - lower body",
+        "steps": [
+            {"type": "warmup", "end": {"type": "time", "value": 300}, "target": {"type": "no.target"}},
+            {"type": "repeat", "iterations": 3, "children": [
+                {"type": "interval", "end": {"type": "time", "value": 60}, "target": {"type": "no.target"}},
+                {"type": "rest", "end": {"type": "time", "value": 90}, "target": {"type": "no.target"}}]},
+            {"type": "cooldown", "end": {"type": "time", "value": 300}, "target": {"type": "no.target"}}],
+    }
+    result, _ = workout.compile_workout(spec)
+    errs, _ = workout.lint_payload(result)
+    assert errs == []
+    assert result["sport_path"] == "raw"
+    assert result["payload"]["sportType"]["sportTypeId"] == 6
+    # 300 warmup + 3*(60+90) + 300 cooldown = 1050s
+    assert result["estimated_duration_secs"] == 1050
+
+
 def test_compile_swimming_sport_id_quirk():
     spec = {"sport": "swimming", "name": "swim",
             "steps": [{"type": "interval", "end": {"type": "distance", "value": 400},

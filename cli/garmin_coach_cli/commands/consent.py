@@ -43,15 +43,41 @@ WRITE_ACTIONS = {
     "delete_workout": "ask",
     "apply_window": "ask",
     # Non-training writes default DENY (the coach has no business touching them).
+    # Coarse legacy keys (kept for back-compat: knowledge docs + tests + any
+    # caller that still reasons over the broad class). Phase 3 adds fine-grained
+    # actions below; the coarse keys stay deny and are NOT removed.
     "write_data": "deny",
     "write_gear": "deny",
     "write_blood_pressure": "deny",
     "write_weigh_in": "deny",
+    # --- Phase 3 fine-grained write actions (SP-0) — all default DENY ----- #
+    # Activity stewardship (S23/S35).
+    "edit_activity": "deny",
+    "create_activity": "deny",
+    "delete_activity": "deny",
+    # Gear management (S22).
+    "attach_gear": "deny",
+    "remove_gear": "deny",
+    "set_gear_default": "deny",
+    # Body metrics (S20/S21).
+    "add_hydration": "deny",
+    "add_weigh_in": "deny",
+    "delete_weigh_in": "deny",
+    "add_body_composition": "deny",
+    # Blood pressure (S19) — most sensitive health write.
+    "add_blood_pressure": "deny",
+    "delete_blood_pressure": "deny",
+    # File import (archive).
+    "import_file": "deny",
 }
 
 # Actions that are inherently destructive (irreversible or removes an existing
-# calendar entry): IGNORE `allow`, always need per-action approval + echo (Q-D).
-DESTRUCTIVE_ACTIONS = ["unschedule_workout", "delete_workout"]
+# record/entry): IGNORE `allow`, always need per-action approval + echo (Q-D).
+DESTRUCTIVE_ACTIONS = [
+    "unschedule_workout", "delete_workout",
+    # Phase 3 destructive writes (SP-0).
+    "delete_activity", "delete_weigh_in", "delete_blood_pressure", "remove_gear",
+]
 
 
 # ------------------------------ defaults --------------------------------- #
@@ -98,7 +124,16 @@ def load_consent() -> dict[str, Any]:
     perms.update(existing.get("permissions") or {})
     merged["permissions"] = perms
     if "destructive_actions" in existing:
-        merged["destructive_actions"] = existing["destructive_actions"]
+        # Union the stored list with the built-in defaults: destructive
+        # classification is a SAFETY invariant, not a user preference, so a
+        # consent.json written before Phase 3 still gains the new destructive
+        # actions. No-clobber: we never drop a stored entry, only add missing
+        # built-ins (preserving stored order, then appending new built-ins).
+        stored = list(existing["destructive_actions"])
+        for a in DESTRUCTIVE_ACTIONS:
+            if a not in stored:
+                stored.append(a)
+        merged["destructive_actions"] = stored
     if "automatic_writes_enabled" in existing:
         merged["automatic_writes_enabled"] = bool(existing["automatic_writes_enabled"])
     if "quiet_hours" in existing:

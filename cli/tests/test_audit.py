@@ -149,13 +149,57 @@ def test_undo_hints_ignores_non_write_events():
 
 
 def test_cmd_log_round_trip():
-    ev = json.dumps(_event(ts="2035-01-13T10:00:00Z"))
+    # `audit log` accepts only non-write/informational events (write-action
+    # events must come from the gate's in-process append, never the public CLI).
+    ev = json.dumps(_event(ts="2035-01-13T10:00:00Z", action="note"))
     env = A.cmd_log(SimpleNamespace(account="default", event=ev))
-    assert env["data"]["event"]["action"] == "schedule_workout"
+    assert env["data"]["event"]["action"] == "note"
     # queryable afterward
-    assert A.cmd_query(_args(action="schedule_workout"))["data"]["count"] == 1
+    assert A.cmd_query(_args(action="note"))["data"]["count"] == 1
+
+
+def test_cmd_log_rejects_write_action_event():
+    # SP-7: the forgery vector — manual append of a write-action event — is
+    # refused (exit kind bad_input / exit 2), so provenance can't be forged.
+    ev = json.dumps(_event(action="create_activity", garmin_object_id="real-1",
+                           object_type="activity"))
+    with pytest.raises(errors.BadInputError, match="write-action"):
+        A.cmd_log(SimpleNamespace(account="default", event=ev))
+    assert A.query_events(action="create_activity") == []
 
 
 def test_cmd_log_rejects_bad_json():
     with pytest.raises(errors.BadInputError):
         A.cmd_log(SimpleNamespace(account="default", event="{not json"))
+
+
+# -------------------- Phase 3 canonical fields (SP-0) -------------------- #
+
+
+def test_phase3_canonical_fields_present_and_ordered():
+    assert "garmin_object_id" in A.EVENT_FIELDS
+    assert "object_type" in A.EVENT_FIELDS
+    assert "value_digest" in A.EVENT_FIELDS
+    # they come AFTER the existing canonical fields
+    assert A.EVENT_FIELDS.index("garmin_object_id") > A.EVENT_FIELDS.index("is_test_artifact")
+
+
+def test_phase3_object_fields_round_trip():
+    stored = A.append_event(_event(
+        action="delete_weigh_in", garmin_object_id="pk-123",
+        object_type="weigh_in", value_digest="sha-abc"))
+    assert stored["garmin_object_id"] == "pk-123"
+    assert stored["object_type"] == "weigh_in"
+    assert stored["value_digest"] == "sha-abc"
+
+
+def test_phase3_write_actions_in_undo_hints():
+    A.append_event(_event(action="delete_activity", garmin_object_id="act-1",
+                          object_type="activity",
+                          undo={"command": "(none)", "reversible": False}))
+    env = A.cmd_undo_hints(_args())
+    assert env["data"]["count"] == 1
+    hint = env["data"]["undo_hints"][0]
+    assert hint["action"] == "delete_activity"
+    assert hint["garmin_object_id"] == "act-1"
+    assert hint["object_type"] == "activity"

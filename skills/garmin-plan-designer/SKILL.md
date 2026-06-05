@@ -104,6 +104,41 @@ goal date + baseline. YOU fill the coaching CONTENT into that skeleton:
 6. **No back-to-back quality** unless the athlete is genuinely advanced AND
    consents — the guardrail defaults this off.
 
+## Reconcile with an existing Garmin Coach / imported plan (S24)
+
+The athlete may ALREADY have a plan Garmin owns — a Garmin Coach (adaptive) plan
+or an imported training plan — with workouts on the calendar. S24 is folded here:
+before (or instead of) designing from scratch, READ what Garmin already has and
+reconcile, so you don't fight an active plan.
+
+- **Read the existing Garmin plans (READ-ONLY).**
+  - `gcoach training-plans list` — the account's Garmin training plans
+    (`available`, `empty`, `plans[]` with id/name/type/status/dates/adaptive). On
+    THIS account it is EMPTY (`empty:true`) → there is no active Garmin plan to
+    defer to, so the agent plan is unconstrained; say so rather than inventing one.
+  - `gcoach training-plans by-id <plan_id> [--adaptive]` — one plan's detail
+    (use `--adaptive` for a Garmin Coach adaptive plan).
+  - `gcoach training-plans scheduled --year YYYY --month MM` — Garmin-scheduled
+    workouts for a month, split into `planned[]` (real Garmin/Coach sessions) vs
+    `other[]` (completed activities the calendar mixes in).
+- **Don't fight an active Garmin plan unless the user wants replacement.** If a
+  Garmin Coach / imported plan is ACTIVE and the user is following it, the default
+  is to COMPLEMENT it — add supporting sessions (e.g. strength, an easy aerobic
+  day) around the Garmin-scheduled key workouts, NOT to overwrite them. Only
+  design a replacement plan if the user explicitly says they want to drop the
+  Garmin plan.
+- **Merge agent recommendations with Garmin's scheduled sessions.** Use
+  `gcoach plan reconcile --plan <id> --start --end` (READ-ONLY) to diff the
+  agent plan's intended sessions vs Garmin scheduled + completed (planned /
+  scheduled / completed / missed per day). Treat Garmin-scheduled key sessions as
+  fixed points and lay your additions around them.
+- **Explain conflicts; never silently overwrite.** When the agent plan and the
+  Garmin plan disagree (two hard days on the same date, volume mismatch, a clash
+  on a rest day), SURFACE the conflict and the trade-off to the user and let them
+  choose — do not quietly reschedule. All of this is READ + DRAFT only; nothing
+  here writes to Garmin (scheduling stays with `garmin-workout-builder`, after
+  explicit approval).
+
 ## The S12 method — the next 7-14 days (microcycle)
 
 Lay out the immediate microcycle as concrete sessions with **hard constraints**
@@ -129,6 +164,10 @@ that is the builder's job after the user approves.
   scheduled / completed / missed per day, plus adherence). Reads Garmin, writes
   nothing. (The standalone weekly-review skill builds on this in a later phase;
   here it is the seed.)
+- `training-plans list` / `training-plans by-id <plan_id> [--adaptive]` /
+  `training-plans scheduled --year YYYY --month MM` — READ-ONLY S24 reconcile
+  inputs: the EXISTING Garmin Coach / imported plans and Garmin-scheduled
+  workouts. Labels empty honestly (this account has none).
 
 ## Representative Calls
 

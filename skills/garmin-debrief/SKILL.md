@@ -111,6 +111,32 @@ Use `summary.aerobic_training_effect` / `anaerobic_training_effect` /
 recommend a concrete next step (e.g. "easy day tomorrow", "this hit its tempo
 intent — repeat in ~7 days").
 
+## Multi-Sport & Golf (S34)
+
+The debrief is sport-aware — it works for runs, rides, swims, walks, hikes, and
+strength sessions, not just running. Read the activity's `sport` first and frame
+the debrief for that sport:
+
+- **Cycling.** The debrief already pulls power time-in-zones for cycling
+  (`data.power_zones`) and computes power consistency. For FTP/power CONTEXT —
+  what the athlete's threshold power is and how a ride's power sat relative to
+  zones — read `gcoach multisport ftp` (returns `ftp_watts`, the 7 Coggan
+  `power_zones`, and an `is_stale` flag). **If FTP is stale, say so** and treat
+  power-zone interpretation as approximate; offer a re-test. For a specific ride's
+  power distribution use `gcoach multisport power-zones <activity_id>`.
+- **Swim / walk / hike / fitness-equipment.** Debrief on the relevant signals
+  (pace/HR/duration; swims have stroke/length data) and skip the ones that don't
+  apply (e.g. no road pace for a pool swim).
+- **Strength.** Read `data.exercise_sets` (or `gcoach activity exercise-sets
+  <id>`); summarize sets/reps/load actually logged — never invent sets.
+- **Golf — SEPARATE from endurance debrief.** Golf is ROUND/SCORE analysis, not
+  pacing/HR. Do NOT run the endurance execution signals on a golf round. Use the
+  dedicated reads: `gcoach multisport golf-summary` (recent rounds),
+  `gcoach multisport golf-scorecard <id>` (one round's scorecard),
+  `gcoach multisport golf-shots <id>` (per-hole shot data). On THIS account golf
+  is EMPTY — `golf-summary` returns `available:false, empty:true`; in that case
+  say there are no golf rounds to analyze rather than inventing a score.
+
 ## Confounders (label, don't over-interpret)
 
 - **Weather** (`data.weather` — temperature, humidity, wind) and **terrain**
@@ -127,6 +153,10 @@ intent — repeat in ~7 days").
 - `activity <last|get|details|splits|typed-splits|split-summaries|weather|
   hr-zones|power-zones|exercise-sets|gear> [<id>]` — thin per-piece accessors
   (default id is `last`).
+- `multisport ftp` — cycling FTP + derived Coggan power zones (flags `is_stale`).
+- `multisport power-zones <activity_id>` — one ride's power time-in-zones.
+- `multisport golf-summary` / `golf-scorecard <id>` / `golf-shots <id>` — golf
+  round reads (separate from the endurance debrief; labeled empty when absent).
 
 ## Representative Calls
 

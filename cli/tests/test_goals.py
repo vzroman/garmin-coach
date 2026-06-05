@@ -108,6 +108,13 @@ class _FakeClient:
 
     def get_goals(self, status="active", **kw): return self._r(f"goals.{status}", self._goals)
     def get_training_plans(self): return self._r("plans", self._plans)
+    def get_training_plan_by_id(self, pid): return self._r("tp_by_id", {"id": pid})
+    def get_adaptive_training_plan_by_id(self, pid): return self._r("tp_adaptive", {"id": pid, "adaptive": True})
+    def get_scheduled_workouts(self, year, month): return self._r("tp_scheduled", {"calendarItems": [
+        {"date": "2026-06-10", "itemType": "workout", "workoutId": 9001,
+         "scheduledWorkoutId": 7001, "title": "Easy Run", "sportTypeKey": "running",
+         "trainingPlanId": 555},
+        {"date": "2026-06-11", "itemType": "activity", "title": "Morning Run"}]})
     def get_race_predictions(self): return self._r("rp", self._rp)
     def get_activities_by_date(self, s, e): return self._r("acts", self._acts)
 
@@ -129,11 +136,47 @@ def test_goals_list_bad_status(monkeypatch):
 
 
 def test_training_plans_list(monkeypatch):
-    client = _FakeClient(plans_payload={"trainingPlanList": [{"planId": 9}]})
+    client = _FakeClient(plans_payload={"trainingPlanList": [
+        {"trainingPlanId": 9, "trainingPlanName": "Coach 10K", "status": "ACTIVE", "adaptive": True}]})
     monkeypatch.setattr(goals, "_client", lambda args: client)
     env = goals.cmd_training_plans_list(_args())
     assert env["ok"] is True
-    assert env["data"]["training_plans"]["trainingPlanList"][0]["planId"] == 9
+    # backward-compatible raw passthrough still present
+    assert env["data"]["training_plans"]["trainingPlanList"][0]["trainingPlanId"] == 9
+    # S24 summarized shape
+    assert env["data"]["available"] is True and env["data"]["empty"] is False
+    assert env["data"]["plan_count"] == 1
+    assert env["data"]["plans"][0]["training_plan_id"] == 9
+    assert env["data"]["plans"][0]["adaptive"] is True
+
+
+def test_training_plans_list_empty_labeled(monkeypatch):
+    # Real account: trainingPlanList [] -> S24 says nothing to reconcile against.
+    client = _FakeClient(plans_payload={"trainingPlanList": []})
+    monkeypatch.setattr(goals, "_client", lambda args: client)
+    env = goals.cmd_training_plans_list(_args())
+    assert env["data"]["empty"] is True and env["data"]["available"] is False
+    assert env["partial"] is True
+    assert any("nothing to reconcile" in w for w in env["warnings"])
+
+
+def test_training_plan_by_id_adaptive(monkeypatch):
+    client = _FakeClient()
+    monkeypatch.setattr(goals, "_client", lambda args: client)
+    d = goals.cmd_training_plan_by_id(_args(plan_id="555", adaptive=True))["data"]
+    assert d["available"] is True and d["adaptive"] is True
+    assert "tp_adaptive" in client.calls
+
+
+def test_training_plans_scheduled_planned_vs_other(monkeypatch):
+    client = _FakeClient()
+    monkeypatch.setattr(goals, "_client", lambda args: client)
+    d = goals.cmd_training_plans_scheduled(_args(year=2026, month=6))["data"]
+    assert d["available"] is True
+    assert d["planned_count"] == 1  # only the real workout, not the completed activity
+    assert d["planned"][0]["workout_id"] == 9001
+    assert d["planned"][0]["training_plan_id"] == 555
+    assert d["other_count"] == 1
 
 
 # ------------------------------- context -------------------------------- #

@@ -340,3 +340,94 @@ def test_token_for_other_account_rejected():
     with pytest.raises(gate.GateError):
         fw.confirm(tok, "schedule_workout", "acctB", payload, consent)
     assert fw.mutations == 0
+
+
+# -------------------- Phase 3 fine-grained actions (SP-0) ---------------- #
+
+
+def test_phase3_add_weigh_in_mint_verify_and_reject_mutation():
+    fw = FakeWriter()
+    consent = _consent(permissions={"add_weigh_in": "ask"})
+    payload = {"weight": 1.0, "timestamp": "2035-01-13T08:00:00Z"}
+    tok = gate.mint_token("add_weigh_in", "default", payload)["token"]
+    assert "echo_code" not in gate.mint_token("add_weigh_in", "default", payload)
+    # mutated weight -> fingerprint mismatch
+    with pytest.raises(gate.GateError, match="does not match"):
+        fw.confirm(tok, "add_weigh_in", "default", {"weight": 2.0, "timestamp": payload["timestamp"]}, consent)
+    assert fw.mutations == 0
+    # exact payload succeeds, single-use
+    fw.confirm(tok, "add_weigh_in", "default", payload, consent)
+    assert fw.mutations == 1
+    with pytest.raises(gate.GateError, match="no pending action"):
+        fw.confirm(tok, "add_weigh_in", "default", payload, consent)
+
+
+def test_phase3_add_hydration_tokenless_and_forged_rejected():
+    fw = FakeWriter()
+    consent = _consent(permissions={"add_hydration": "ask"})
+    payload = {"value_ml": 500, "date": "2035-01-13"}
+    # forged token (fingerprint right, never minted) -> no pending action
+    fp = gate.action_fingerprint("add_hydration", "default", payload)
+    forged = f"{fp}.deadbeefdeadbeef.{int(time.time()) + 999}"
+    with pytest.raises(gate.GateError, match="no pending action"):
+        fw.confirm(forged, "add_hydration", "default", payload, consent)
+    # malformed / tokenless
+    with pytest.raises(gate.GateError, match="malformed"):
+        gate.verify_and_consume("", "add_hydration", "default", payload, consent)
+    assert fw.mutations == 0
+
+
+def test_phase3_add_blood_pressure_identity_fields_track():
+    fw = FakeWriter()
+    consent = _consent(permissions={"add_blood_pressure": "ask"})
+    payload = {"systolic": 120, "diastolic": 80, "pulse": 60, "timestamp": "2035-01-13T08:00:00Z"}
+    tok = gate.mint_token("add_blood_pressure", "default", payload)["token"]
+    # a changed systolic invalidates the token
+    with pytest.raises(gate.GateError, match="does not match"):
+        fw.confirm(tok, "add_blood_pressure", "default", {**payload, "systolic": 130}, consent)
+    fw.confirm(tok, "add_blood_pressure", "default", payload, consent)
+    assert fw.mutations == 1
+
+
+def test_phase3_set_gear_default_mint_verify():
+    fw = FakeWriter()
+    consent = _consent(permissions={"set_gear_default": "ask"})
+    payload = {"gear_uuid": "uuid-1", "activity_type": "running"}
+    tok = gate.mint_token("set_gear_default", "default", payload)["token"]
+    fw.confirm(tok, "set_gear_default", "default", payload, consent)
+    assert fw.mutations == 1
+
+
+def test_phase3_destructive_delete_activity_requires_echo():
+    """delete_activity is destructive: minted echo, refused without it."""
+    fw = FakeWriter()
+    # delete_activity is destructive by default; set to ask so consent permits
+    # (the echo requirement is independent of the allow/ask matrix value).
+    consent = _consent(permissions={"delete_activity": "ask"})
+    payload = {"activity_id": "act-1", "resolved_name": "[COACH-TEST] manual"}
+    minted = gate.mint_token("delete_activity", "default", payload, destructive=True)
+    assert isinstance(minted["echo_code"], str) and len(minted["echo_code"]) == gate.ECHO_LEN
+    with pytest.raises(gate.GateError, match="echo code"):
+        fw.confirm(minted["token"], "delete_activity", "default", payload, consent, echo=None)
+    assert fw.mutations == 0
+    fw.confirm(minted["token"], "delete_activity", "default", payload, consent,
+               echo=minted["echo_code"])
+    assert fw.mutations == 1
+
+
+def test_phase3_destructive_set_via_is_destructive():
+    """The new destructive actions are recognized by the builtin set."""
+    for action in ("delete_activity", "delete_weigh_in", "delete_blood_pressure", "remove_gear"):
+        assert gate.is_destructive(action, None) is True, action
+    assert gate.is_destructive("add_weigh_in", None) is False
+
+
+def test_phase3_delete_weigh_in_deny_blocks_even_with_token():
+    """Deny (the default for the new actions) beats a valid token."""
+    fw = FakeWriter()
+    consent = _consent()  # delete_weigh_in defaults to deny
+    payload = {"sample_pk": "pk-1", "resolved_date": "2035-01-13", "resolved_weight": 1.0}
+    tok = gate.mint_token("delete_weigh_in", "default", payload, destructive=True)["token"]
+    with pytest.raises(gate.ConsentDeniedError, match="denies"):
+        fw.confirm(tok, "delete_weigh_in", "default", payload, consent)
+    assert fw.mutations == 0

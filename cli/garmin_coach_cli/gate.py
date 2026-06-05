@@ -134,6 +134,62 @@ def _payload_identity(action_type: str, payload: dict[str, Any]) -> dict[str, An
             "end": p.get("end"),
             "batch_fingerprint": p.get("batch_fingerprint"),
         }
+    # --- Phase 3 fine-grained write actions (SP-0) --------------------- #
+    # Each identity = the resolved object id + the human-shown summary fields,
+    # mirroring delete_workout's `resolved_*` approach so the fingerprint stays
+    # STABLE across preview/confirm yet rejects any drift in the shown action.
+    if action_type == "add_weigh_in":
+        return {"weight": p.get("weight"), "timestamp": p.get("timestamp")}
+    if action_type == "delete_weigh_in":
+        # destructive: the exact sample primary key + what it resolved to
+        return {
+            "sample_pk": p.get("sample_pk"),
+            "resolved_date": p.get("resolved_date"),
+            "resolved_weight": p.get("resolved_weight"),
+        }
+    if action_type == "add_hydration":
+        return {"value_ml": p.get("value_ml"), "date": p.get("date")}
+    if action_type == "add_body_composition":
+        return {
+            "timestamp": p.get("timestamp"),
+            "weight": p.get("weight"),
+            "digest": p.get("digest"),
+        }
+    if action_type == "add_blood_pressure":
+        return {
+            "systolic": p.get("systolic"),
+            "diastolic": p.get("diastolic"),
+            "pulse": p.get("pulse"),
+            "timestamp": p.get("timestamp"),
+        }
+    if action_type == "delete_blood_pressure":
+        # destructive
+        return {"version": p.get("version"), "resolved_date": p.get("resolved_date")}
+    if action_type == "set_gear_default":
+        return {"gear_uuid": p.get("gear_uuid"), "activity_type": p.get("activity_type")}
+    if action_type == "attach_gear":
+        return {"gear_uuid": p.get("gear_uuid"), "activity_id": p.get("activity_id")}
+    if action_type == "remove_gear":
+        # destructive
+        return {"gear_uuid": p.get("gear_uuid"), "activity_id": p.get("activity_id")}
+    if action_type == "edit_activity":
+        return {
+            "activity_id": p.get("activity_id"),
+            "field": p.get("field"),
+            "new_value": p.get("new_value"),
+        }
+    if action_type == "create_activity":
+        return {
+            "name": p.get("name"),
+            "sport": p.get("sport"),
+            "start": p.get("start"),
+            "digest": p.get("digest"),
+        }
+    if action_type == "delete_activity":
+        # destructive: activity id + the resolved name we showed the user
+        return {"activity_id": p.get("activity_id"), "resolved_name": p.get("resolved_name")}
+    if action_type == "import_file":
+        return {"filename": p.get("filename"), "sha256": p.get("sha256")}
     # Generic fallback: canonicalize the whole payload.
     return dict(p)
 
@@ -256,7 +312,11 @@ def _parse_token(token: str) -> tuple[str, int]:
 
 def is_destructive(action_type: str, consent: dict[str, Any] | None) -> bool:
     """Whether an action is destructive per the consent matrix (or built-in set)."""
-    builtin = {"unschedule_workout", "delete_workout"}
+    builtin = {
+        "unschedule_workout", "delete_workout",
+        # Phase 3 destructive writes (SP-0).
+        "delete_activity", "delete_weigh_in", "delete_blood_pressure", "remove_gear",
+    }
     listed = set((consent or {}).get("destructive_actions") or [])
     return action_type in (builtin | listed)
 

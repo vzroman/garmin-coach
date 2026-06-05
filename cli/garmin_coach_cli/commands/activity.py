@@ -457,6 +457,714 @@ def _match_scheduled(args: Any, client: Any, start_local: str | None) -> tuple[d
     return None, "no scheduled workout to compare on that date — analyzing execution only"
 
 
+# ====================================================================== #
+# SP-7 — ACTIVITY STEWARDSHIP: list/types reads + create/rename/retype/    #
+#        delete + archive import/upload (S23 + S35). Gated + audited.       #
+# ====================================================================== #
+#
+# Every mutating path is dry-run by default (gate.resolve_write_mode), goes
+# preview -> confirm (single-use token; delete also requires the human-echo
+# code), and writes an audit event. Two test-artifact disciplines mirror the
+# workout SP-C/D + body SP-5 guards:
+#
+#   - [COACH-TEST] NAME GUARD (create-manual / rename / retype): we only ever
+#     create or mutate an activity whose name marks it as a synthetic test
+#     artifact. Garmin REJECTS future-dated activities, so the synthetic marker
+#     is the `[COACH-TEST]` NAME (not a far-future date). --allow-real is
+#     accepted but INERT here (never relaxes the guard).
+#
+#   - PROVENANCE GUARD (delete): we refuse to delete ANY activity we did not
+#     create ourselves. Provenance is proven from the audit log (a create_activity
+#     event whose garmin_object_id == this activityId). The account's 433 REAL
+#     activities have no such create event, so each is REFUSED — even with
+#     --allow-real (which is INERT here). The preview RESOLVES & SHOWS the
+#     activity (name/sport/date) before any delete.
+
+import hashlib as _hashlib
+import json as _json
+
+from .. import gate
+from ..commands import audit as audit_cmd
+from ..commands import consent as consent_cmd
+from ..jsonio import utc_now_iso as _utc_now_iso
+
+TEST_PREFIX = "[COACH-TEST]"
+# Allowed upload/import file extensions (mirror the library's enum).
+_IMPORT_EXTS = {"fit", "gpx", "tcx"}
+
+
+def _digest(obj: Any) -> str:
+    canon = _json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
+
+
+def _enforce_test_prefix(name: str, args: Any, op: str) -> None:
+    """Hard guard: SP-7 only ever creates/mutates `[COACH-TEST]` activities.
+
+    `--allow-real` is accepted but INERT here; it never relaxes the guard.
+    """
+    if (name or "").startswith(TEST_PREFIX):
+        return
+    raise errors.BadInputError(
+        f"refusing to {op} an activity whose name does not start with "
+        f"'{TEST_PREFIX}': {name!r}. SP-7 only ever creates/mutates synthetic "
+        f"test artifacts; this protects the account's 433 real activities. "
+        f"(--allow-real is inert in this sub-phase.)")
+
+
+def _norm_activity(a: dict[str, Any]) -> dict[str, Any]:
+    """Reduce a raw activity-list entry to the fields callers need."""
+    if not isinstance(a, dict):
+        return {}
+    at = a.get("activityType") or {}
+    return {
+        "activityId": a.get("activityId"),
+        "name": a.get("activityName"),
+        "type": at.get("typeKey") if isinstance(at, dict) else at,
+        "startTimeLocal": a.get("startTimeLocal"),
+        "distance_m": a.get("distance"),
+        "duration_s": a.get("duration"),
+    }
+
+
+def _activities_list(payload: Any) -> list[dict[str, Any]]:
+    """Normalize either a bare list or {activityList:[...]} into a list."""
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = payload.get("activityList") or payload.get("activities") or []
+    else:
+        items = []
+    return [a for a in items if isinstance(a, dict)]
+
+
+def _created_activity_ids(account: str) -> set[str]:
+    """The set of activityIds WE created (provenance via the audit log).
+
+    A delete is permitted only for an activityId that has a prior create_activity
+    OR import_file audit event on this account (both create a new activity WE
+    own). None of the 433 real activities has such an event, so each is refused.
+    """
+    ids: set[str] = set()
+    for action in ("create_activity", "import_file"):
+        for ev in audit_cmd.query_events(action=action):
+            if (ev.get("account") == account
+                    and ev.get("object_type") == "activity"
+                    and ev.get("garmin_object_id") is not None):
+                ids.add(str(ev.get("garmin_object_id")))
+    return ids
+
+
+# ------------------------------- reads ----------------------------------- #
+
+
+def cmd_list(args: Any) -> dict[str, Any]:
+    """gcoach activity list [--limit N] [--type <key>]. READ-only.
+
+    Returns normalized recent activities + a total count + a stable sorted id
+    fingerprint (the zero-collateral before/after proof).
+    """
+    client = _client(args)
+    limit = int(getattr(args, "limit", 20) or 20)
+    atype = getattr(args, "type", None)
+    payload, err = sweep.fetch_under_contract(
+        args.account, "activity.list", (0, limit, atype),
+        lambda: client.get_activities(0, limit, atype), cdate=None)
+    warnings: list[str] = []
+    if err is not None:
+        warnings.append(f"activity list unavailable (fetch failed: {err})")
+        items: list[dict[str, Any]] = []
+    else:
+        items = _activities_list(payload)
+    norm = [_norm_activity(a) for a in items]
+    data = {
+        "count": len(norm),
+        "limit": limit,
+        "activities": norm,
+        "ids": sorted(str(a.get("activityId")) for a in norm),
+    }
+    return success_envelope("activity list", args.account, data,
+                            params={"limit": limit, "type": atype},
+                            warnings=warnings, partial=not norm)
+
+
+def cmd_count(args: Any) -> dict[str, Any]:
+    """gcoach activity count. READ-only TOTAL activity count (pages all).
+
+    The before/after exit-gate compares this exact total. Pages get_activities
+    until exhausted so the count is the true account total, not a window.
+    """
+    client = _client(args)
+    page = int(getattr(args, "page_size", 100) or 100)
+    total = 0
+    start = 0
+    warnings: list[str] = []
+    while True:
+        batch, err = sweep.fetch_under_contract(
+            args.account, "activity.count", (start, page),
+            lambda: client.get_activities(start, page), cdate=None)
+        if err is not None:
+            warnings.append(f"activity count fetch failed at offset {start}: {err}")
+            break
+        items = _activities_list(batch)
+        total += len(items)
+        if len(items) < page:
+            break
+        start += page
+    data = {"total": total}
+    return success_envelope("activity count", args.account, data,
+                            params={}, warnings=warnings)
+
+
+def cmd_by_date(args: Any) -> dict[str, Any]:
+    """gcoach activity by-date --start --end [--type]. READ-only."""
+    start = dates.validate_date(getattr(args, "start", None) or dates.resolve_date("today"))
+    end_arg = getattr(args, "end", None)
+    end = dates.validate_date(end_arg) if end_arg else None
+    atype = getattr(args, "type", None)
+    client = _client(args)
+    payload, err = sweep.fetch_under_contract(
+        args.account, "activity.by_date", (start, end, atype),
+        lambda: client.get_activities_by_date(start, end, atype), cdate=None)
+    warnings: list[str] = []
+    items = [] if err is not None else _activities_list(payload)
+    if err is not None:
+        warnings.append(f"activities by date unavailable (fetch failed: {err})")
+    norm = [_norm_activity(a) for a in items]
+    data = {"start": start, "end": end, "count": len(norm), "activities": norm,
+            "ids": sorted(str(a.get("activityId")) for a in norm)}
+    return success_envelope("activity by-date", args.account, data,
+                            params={"start": start, "end": end, "type": atype},
+                            warnings=warnings, partial=not norm)
+
+
+def cmd_fordate(args: Any) -> dict[str, Any]:
+    """gcoach activity fordate --date. READ-only activities for one date."""
+    date, tz_warn = dates.resolve_date_with_warning(getattr(args, "date", None) or "today")
+    client = _client(args)
+    payload, err = sweep.fetch_under_contract(
+        args.account, "activity.fordate", (date,),
+        lambda: client.get_activities_fordate(date), cdate=date)
+    warnings: list[str] = []
+    if tz_warn:
+        warnings.append(tz_warn)
+    present = (err is None) and payload not in (None, {}, [])
+    if err is not None:
+        warnings.append(f"activities for {date} unavailable (fetch failed: {err})")
+    return success_envelope("activity fordate", args.account,
+                            {"date": date, "value": payload if present else None},
+                            params={"date": date}, warnings=warnings, partial=not present)
+
+
+def cmd_types(args: Any) -> dict[str, Any]:
+    """gcoach activity types. READ-only list of activity types (typeKey/typeId)."""
+    client = _client(args)
+    payload, err = sweep.fetch_under_contract(
+        args.account, "activity.types", (), client.get_activity_types, cdate=None)
+    warnings: list[str] = []
+    types = _type_list(payload) if err is None else []
+    if err is not None:
+        warnings.append(f"activity types unavailable (fetch failed: {err})")
+    data = {"count": len(types), "types": types}
+    return success_envelope("activity types", args.account, data,
+                            params={}, warnings=warnings, partial=not types)
+
+
+def _type_list(payload: Any) -> list[dict[str, Any]]:
+    """Normalize the activity-types payload to [{typeKey,typeId,parentTypeId}]."""
+    seq = payload if isinstance(payload, list) else (
+        payload.get("activityTypes") if isinstance(payload, dict) else None) or []
+    out: list[dict[str, Any]] = []
+    for t in seq:
+        if isinstance(t, dict) and t.get("typeKey"):
+            out.append({"typeKey": t.get("typeKey"), "typeId": t.get("typeId"),
+                        "parentTypeId": t.get("parentTypeId")})
+    return out
+
+
+def _resolve_type(client: Any, account: str, type_key: str) -> dict[str, Any]:
+    """Resolve a typeKey to {typeId,typeKey,parentTypeId} via get_activity_types."""
+    payload, err = sweep.fetch_under_contract(
+        account, "activity.types", (), client.get_activity_types, cdate=None)
+    if err is not None:
+        raise errors.BadInputError(f"could not fetch activity types to resolve "
+                                   f"'{type_key}' (fetch failed: {err})")
+    for t in _type_list(payload):
+        if t["typeKey"] == type_key:
+            return t
+    raise errors.BadInputError(
+        f"unknown activity type '{type_key}'; run `gcoach activity types` to list valid keys")
+
+
+def _resolve_activity(client: Any, account: str, activity_id: str) -> dict[str, Any] | None:
+    """Resolve ONE activity (get_activity) so preview/guards can SHOW it."""
+    value, err = sweep.fetch_under_contract(
+        account, "activity.get", (activity_id,),
+        lambda: client.get_activity(activity_id), cdate=None)
+    if err is not None or not value:
+        return None
+    return _flatten(value)
+
+
+# ----------------------------- create-manual ----------------------------- #
+
+
+def cmd_create_manual(args: Any) -> dict[str, Any]:
+    """gcoach activity create-manual --name --sport --start --duration-min
+    --distance-km [--tz] [--preview | --confirm <token>].
+
+    NON-destructive (create_activity). Garmin REJECTS future-dated activities,
+    so the synthetic marker is the `[COACH-TEST]` NAME (enforced) + a recent/now
+    --start. preview shows the summary + mints a token. confirm verifies the
+    token, creates the manual activity, CAPTURES the new activityId, and audits
+    it (garmin_object_id = activityId, undo = activity delete, reversible:true).
+    """
+    name = getattr(args, "name", None)
+    sport = getattr(args, "sport", None)
+    if not name or not sport:
+        raise errors.BadInputError("create-manual requires --name and --sport")
+    duration_min = getattr(args, "duration_min", None)
+    distance_km = getattr(args, "distance_km", None)
+    if duration_min is None:
+        raise errors.BadInputError("create-manual requires --duration-min")
+    duration_min = int(duration_min)
+    distance_km = float(distance_km) if distance_km is not None else 0.0
+    tz = getattr(args, "tz", None) or "UTC"
+    # default start = now (Garmin rejects future dates; never use far-future).
+    start = getattr(args, "start", None) or _dt.datetime.now().replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%S.000")
+    if "T" not in start:
+        start = f"{start}T08:00:00.000"
+
+    # [COACH-TEST] name guard (synthetic-only during testing).
+    _enforce_test_prefix(name, args, "create")
+
+    account = args.account
+    action = "create_activity"
+    digest = _digest({"name": name, "sport": sport, "start": start,
+                      "duration_min": duration_min, "distance_km": distance_km, "tz": tz})
+    gate_payload = {"name": name, "sport": sport, "start": start, "digest": digest}
+    preview = {"name": name, "sport": sport, "start": start, "tz": tz,
+               "duration_min": duration_min, "distance_km": distance_km,
+               "is_test_artifact": True}
+
+    consent = consent_cmd.load_consent()
+    mode = gate.resolve_write_mode(getattr(args, "preview", False), getattr(args, "confirm", None))
+
+    if mode == "preview":
+        decision = consent_cmd.effective_decision(consent, action)
+        if decision["decision"] == "deny":
+            raise gate.ConsentDeniedError(decision["reason"])
+        minted = gate.mint_token(action, account, gate_payload, destructive=False, preview=preview)
+        data = {"mode": "preview", "action": action, "summary": preview,
+                "confirm_token": minted["token"], "expires_at": minted["expires_at"],
+                "consent": {"decision": decision["decision"],
+                            "requires_confirm": decision["requires_confirm"]},
+                "next": "re-run with --confirm <token> to create this manual activity (nothing written yet)"}
+        return success_envelope("activity create-manual", account, data,
+                                params={"mode": "preview"}, source="local")
+
+    token = getattr(args, "confirm")
+    gate.verify_and_consume(token, action, account, gate_payload, consent, echo=None)
+
+    client = _client(args)
+    resp = client.create_manual_activity(
+        start_datetime=start, time_zone=tz, type_key=sport,
+        distance_km=distance_km, duration_min=duration_min, activity_name=name)
+    new_id = _extract_activity_id(resp)
+    warnings: list[str] = []
+    if new_id is None:
+        warnings.append("create response did not contain an activityId")
+
+    audit_cmd.append_event({
+        "action": action, "account": account, "date": start[:10],
+        "garmin_object_id": new_id, "object_type": "activity",
+        "value_digest": digest, "name": name, "sport": sport,
+        "confirm_token": token,
+        "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
+        "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
+        "result": "ok" if new_id is not None else "created_no_id",
+        "is_test_artifact": True,
+        "undo": {"command": (f"gcoach activity delete --id {new_id} "
+                             f"--preview   # then --confirm <tok> --echo <code>"),
+                 "reversible": True},
+    })
+
+    data = {"mode": "confirm", "activityId": new_id, "name": name, "sport": sport,
+            "start": start, "is_test_artifact": True, "audited": True}
+    return success_envelope("activity create-manual", account, data,
+                            params={"mode": "confirm"}, warnings=warnings)
+
+
+def _extract_activity_id(resp: Any) -> Any:
+    """Pull the new activityId out of a create_manual_activity response."""
+    if isinstance(resp, dict):
+        return resp.get("activityId") or (resp.get("summaryDTO") or {}).get("activityId")
+    if hasattr(resp, "json"):
+        try:
+            j = resp.json()
+            if isinstance(j, dict):
+                return j.get("activityId")
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+# -------------------------------- rename --------------------------------- #
+
+
+def cmd_rename(args: Any) -> dict[str, Any]:
+    """gcoach activity rename --id --name [--preview | --confirm <token>].
+
+    NON-destructive (edit_activity). Resolves NOW (both modes) to SHOW the
+    current name and enforce the [COACH-TEST] guard against the LIVE name (we
+    only ever rename a synthetic test activity). preview mints a token; confirm
+    sets the new name and audits it (undo = rename back to the old name).
+    """
+    aid = getattr(args, "id", None)
+    new_name = getattr(args, "name", None)
+    if aid is None or not new_name:
+        raise errors.BadInputError("rename requires --id and --name")
+    aid = str(aid)
+
+    account = args.account
+    action = "edit_activity"
+    consent = consent_cmd.load_consent()
+    mode = gate.resolve_write_mode(getattr(args, "preview", False), getattr(args, "confirm", None))
+
+    client = _client(args)
+    current = _resolve_activity(client, account, aid)
+    if current is None:
+        raise errors.NotFoundError(f"activity {aid} not found; nothing to rename")
+    current_name = current.get("activityName")
+    # Guard: only rename an activity that IS a synthetic test artifact.
+    _enforce_test_prefix(current_name, args, "rename")
+    # And the NEW name must also stay a test artifact.
+    _enforce_test_prefix(new_name, args, "rename to")
+
+    gate_payload = {"activity_id": aid, "field": "name", "new_value": new_name}
+    preview = {"activityId": aid, "field": "name", "current_name": current_name,
+               "new_name": new_name}
+
+    if mode == "preview":
+        decision = consent_cmd.effective_decision(consent, action)
+        if decision["decision"] == "deny":
+            raise gate.ConsentDeniedError(decision["reason"])
+        minted = gate.mint_token(action, account, gate_payload, destructive=False, preview=preview)
+        data = {"mode": "preview", "action": action, "summary": preview,
+                "confirm_token": minted["token"], "expires_at": minted["expires_at"],
+                "consent": {"decision": decision["decision"],
+                            "requires_confirm": decision["requires_confirm"]},
+                "next": "re-run with --confirm <token> to rename (nothing written yet)"}
+        return success_envelope("activity rename", account, data,
+                                params={"mode": "preview"}, source="local")
+
+    token = getattr(args, "confirm")
+    gate.verify_and_consume(token, action, account, gate_payload, consent, echo=None)
+
+    client.set_activity_name(aid, new_name)
+
+    audit_cmd.append_event({
+        "action": action, "account": account,
+        "garmin_object_id": aid, "object_type": "activity",
+        "value_digest": _digest(gate_payload), "name": new_name,
+        "confirm_token": token,
+        "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
+        "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
+        "result": "ok", "is_test_artifact": True,
+        "field": "name", "old_value": current_name, "new_value": new_name,
+        "undo": {"command": (f"gcoach activity rename --id {aid} "
+                             f"--name {current_name!r} --preview"),
+                 "reversible": True},
+    })
+
+    data = {"mode": "confirm", "activityId": aid, "field": "name",
+            "old_name": current_name, "new_name": new_name, "audited": True}
+    return success_envelope("activity rename", account, data, params={"mode": "confirm"})
+
+
+# -------------------------------- retype --------------------------------- #
+
+
+def cmd_retype(args: Any) -> dict[str, Any]:
+    """gcoach activity retype --id --type [--preview | --confirm <token>].
+
+    NON-destructive (edit_activity). Resolves NOW to SHOW current type + enforce
+    the [COACH-TEST] guard against the LIVE name. Resolves the new typeKey to
+    {typeId,parentTypeId} via get_activity_types. confirm sets the type + audits
+    (undo = retype back to the old type).
+    """
+    aid = getattr(args, "id", None)
+    new_type = getattr(args, "type", None)
+    if aid is None or not new_type:
+        raise errors.BadInputError("retype requires --id and --type")
+    aid = str(aid)
+
+    account = args.account
+    action = "edit_activity"
+    consent = consent_cmd.load_consent()
+    mode = gate.resolve_write_mode(getattr(args, "preview", False), getattr(args, "confirm", None))
+
+    client = _client(args)
+    current = _resolve_activity(client, account, aid)
+    if current is None:
+        raise errors.NotFoundError(f"activity {aid} not found; nothing to retype")
+    current_name = current.get("activityName")
+    current_type = _sport(current)
+    # Guard: only retype a synthetic test activity.
+    _enforce_test_prefix(current_name, args, "retype")
+
+    type_dto = _resolve_type(client, account, new_type)
+
+    gate_payload = {"activity_id": aid, "field": "type", "new_value": new_type}
+    preview = {"activityId": aid, "field": "type", "current_type": current_type,
+               "new_type": new_type, "resolved": type_dto, "name": current_name}
+
+    if mode == "preview":
+        decision = consent_cmd.effective_decision(consent, action)
+        if decision["decision"] == "deny":
+            raise gate.ConsentDeniedError(decision["reason"])
+        minted = gate.mint_token(action, account, gate_payload, destructive=False, preview=preview)
+        data = {"mode": "preview", "action": action, "summary": preview,
+                "confirm_token": minted["token"], "expires_at": minted["expires_at"],
+                "consent": {"decision": decision["decision"],
+                            "requires_confirm": decision["requires_confirm"]},
+                "next": "re-run with --confirm <token> to retype (nothing written yet)"}
+        return success_envelope("activity retype", account, data,
+                                params={"mode": "preview"}, source="local")
+
+    token = getattr(args, "confirm")
+    gate.verify_and_consume(token, action, account, gate_payload, consent, echo=None)
+
+    client.set_activity_type(aid, type_dto["typeId"], type_dto["typeKey"],
+                             type_dto.get("parentTypeId"))
+
+    audit_cmd.append_event({
+        "action": action, "account": account,
+        "garmin_object_id": aid, "object_type": "activity",
+        "value_digest": _digest(gate_payload), "name": current_name,
+        "sport": new_type, "confirm_token": token,
+        "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
+        "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
+        "result": "ok", "is_test_artifact": True,
+        "field": "type", "old_value": current_type, "new_value": new_type,
+        "undo": {"command": (f"gcoach activity retype --id {aid} "
+                             f"--type {current_type} --preview"),
+                 "reversible": True},
+    })
+
+    data = {"mode": "confirm", "activityId": aid, "field": "type",
+            "old_type": current_type, "new_type": new_type, "audited": True}
+    return success_envelope("activity retype", account, data, params={"mode": "confirm"})
+
+
+# -------------------------------- delete --------------------------------- #
+
+
+def cmd_delete(args: Any) -> dict[str, Any]:
+    """gcoach activity delete --id [--preview | --confirm <token> --echo <code>].
+
+    DESTRUCTIVE (delete_activity). Resolves NOW (both modes) to SHOW the activity
+    AND enforce TWO independent guards (both required): (1) the [COACH-TEST] NAME
+    guard on the RESOLVED LIVE name, and (2) the PROVENANCE guard (a create_activity
+    audit event). The account's 433 real activities are therefore each REFUSED —
+    even with --allow-real (INERT), and even if a create_activity audit event were
+    FORGED, because their live name is not [COACH-TEST]. preview mints a token +
+    echo; confirm deletes via delete_activity and audits (reversible:false).
+    """
+    aid = getattr(args, "id", None)
+    if aid is None:
+        raise errors.BadInputError("activity delete requires --id")
+    aid = str(aid)
+
+    account = args.account
+    action = "delete_activity"
+    consent = consent_cmd.load_consent()
+    mode = gate.resolve_write_mode(getattr(args, "preview", False), getattr(args, "confirm", None))
+
+    client = _client(args)
+    current = _resolve_activity(client, account, aid)
+    if current is None:
+        raise errors.NotFoundError(f"activity {aid} not found; nothing to delete")
+    resolved_name = current.get("activityName")
+    resolved_sport = _sport(current)
+    resolved_start = current.get("startTimeLocal")
+
+    # [COACH-TEST] NAME GUARD (defense in depth, SP-7 fix): regardless of audit
+    # provenance, refuse to delete unless the RESOLVED LIVE name marks it as a
+    # synthetic test artifact. This makes name+provenance BOTH required, so even
+    # a FORGED create_activity audit event for a real activity (e.g. "Custom" /
+    # "hiit") cannot make it deletable. (--allow-real is inert in this sub-phase.)
+    _enforce_test_prefix(resolved_name, args, "delete")
+
+    # PROVENANCE GUARD: only delete an activity WE created.
+    ours = aid in _created_activity_ids(account)
+    if not ours:
+        # --allow-real is INERT here (never relaxes the guard in this sub-phase).
+        raise errors.BadInputError(
+            f"refusing to delete activity {aid} ({resolved_name!r}, {resolved_sport} "
+            f"on {resolved_start}): it was NOT created by the coach (no "
+            f"create_activity audit record). Only synthetic [COACH-TEST] activities "
+            f"we created may be deleted; this protects the account's 433 real "
+            f"activities. (--allow-real is inert in this sub-phase.)")
+
+    gate_payload = {"activity_id": aid, "resolved_name": resolved_name}
+
+    if mode == "preview":
+        decision = consent_cmd.effective_decision(consent, action)
+        if decision["decision"] == "deny":
+            raise gate.ConsentDeniedError(decision["reason"])
+        will_delete = {"activityId": aid, "name": resolved_name,
+                       "sport": resolved_sport, "start": resolved_start,
+                       "destructive": True}
+        minted = gate.mint_token(action, account, gate_payload, destructive=True, preview=will_delete)
+        data = {"mode": "preview", "action": action, "destructive": True,
+                "will_delete": will_delete, "confirm_token": minted["token"],
+                "echo_code": minted["echo_code"], "expires_at": minted["expires_at"],
+                "next": ("re-run with --confirm <token> --echo <code> to DELETE this "
+                         "activity (irreversible; nothing has been deleted yet)")}
+        return success_envelope("activity delete", account, data,
+                                params={"mode": "preview"}, source="local")
+
+    token = getattr(args, "confirm")
+    echo = getattr(args, "echo", None)
+    gate.verify_and_consume(token, action, account, gate_payload, consent, echo=echo)
+
+    client.delete_activity(aid)
+
+    audit_cmd.append_event({
+        "action": action, "account": account, "date": str(resolved_start or "")[:10] or None,
+        "garmin_object_id": aid, "object_type": "activity",
+        "value_digest": _digest(gate_payload), "name": resolved_name,
+        "sport": resolved_sport, "confirm_token": token,
+        "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
+        "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
+        "result": "deleted", "is_test_artifact": str(resolved_name or "").startswith(TEST_PREFIX),
+        "undo": {"command": None, "reversible": False},  # delete is terminal
+    })
+
+    data = {"mode": "confirm", "deleted_activity_id": aid, "name": resolved_name,
+            "sport": resolved_sport, "audited": True, "reversible": False}
+    return success_envelope("activity delete", account, data, params={"mode": "confirm"})
+
+
+# ----------------------- archive import / upload ------------------------- #
+
+
+def _validate_import_file(path_arg: str | None) -> tuple[str, str, str]:
+    """Validate a FIT/GPX/TCX file path; return (path, ext, sha256)."""
+    from pathlib import Path as _Path
+    if not path_arg:
+        raise errors.BadInputError("import/upload requires --file <path>")
+    p = _Path(path_arg)
+    if not p.exists() or not p.is_file():
+        raise errors.InvalidFileError(f"file not found: {path_arg}")
+    ext = p.suffix.lstrip(".").lower()
+    if ext not in _IMPORT_EXTS:
+        raise errors.BadInputError(
+            f"unsupported file extension '{ext}'; allowed: {sorted(_IMPORT_EXTS)}")
+    sha = _hashlib.sha256(p.read_bytes()).hexdigest()
+    return str(p), ext, sha
+
+
+def _cmd_archive(args: Any, *, method: str, label: str) -> dict[str, Any]:
+    """Shared import/upload handler (import_file). NON-destructive.
+
+    preview validates+shows the file (name + sha256) + mints a token. confirm
+    sends it via import_activity/upload_activity, captures the new activityId,
+    and audits it (undo = activity delete, reversible:true).
+    """
+    path, ext, sha = _validate_import_file(getattr(args, "file", None))
+    from pathlib import Path as _Path
+    filename = _Path(path).name
+
+    account = args.account
+    action = "import_file"
+    gate_payload = {"filename": filename, "sha256": sha}
+    preview = {"filename": filename, "ext": ext, "sha256": sha, "method": method}
+
+    consent = consent_cmd.load_consent()
+    mode = gate.resolve_write_mode(getattr(args, "preview", False), getattr(args, "confirm", None))
+
+    if mode == "preview":
+        decision = consent_cmd.effective_decision(consent, action)
+        if decision["decision"] == "deny":
+            raise gate.ConsentDeniedError(decision["reason"])
+        minted = gate.mint_token(action, account, gate_payload, destructive=False, preview=preview)
+        data = {"mode": "preview", "action": action, "summary": preview,
+                "confirm_token": minted["token"], "expires_at": minted["expires_at"],
+                "consent": {"decision": decision["decision"],
+                            "requires_confirm": decision["requires_confirm"]},
+                "next": f"re-run with --confirm <token> to {label} this file (nothing written yet)"}
+        return success_envelope(f"archive {label}", account, data,
+                                params={"mode": "preview"}, source="local")
+
+    token = getattr(args, "confirm")
+    gate.verify_and_consume(token, action, account, gate_payload, consent, echo=None)
+
+    client = _client(args)
+    resp = getattr(client, method)(path)
+    new_id = _extract_import_activity_id(resp)
+    warnings: list[str] = []
+    if new_id is None:
+        # The import/upload response shape varies (and may be async); resolve the
+        # new activity from the most-recent activity so cleanup provenance works.
+        try:
+            last = client.get_last_activity()
+            if isinstance(last, dict):
+                new_id = last.get("activityId")
+        except Exception:  # noqa: BLE001
+            new_id = None
+        if new_id is None:
+            warnings.append(f"{label} response did not contain an activityId")
+        else:
+            warnings.append(f"{label} activityId resolved via most-recent activity")
+
+    audit_cmd.append_event({
+        "action": action, "account": account,
+        "garmin_object_id": new_id, "object_type": "activity",
+        "value_digest": sha, "name": filename,
+        "confirm_token": token,
+        "consent_state": consent_cmd.effective_decision(consent, action)["decision"],
+        "inputs_digest": gate.action_fingerprint(action, account, gate_payload),
+        "result": "ok" if new_id is not None else "imported_no_id",
+        "is_test_artifact": True, "method": method,
+        "undo": {"command": (f"gcoach activity delete --id {new_id} --preview"
+                             if new_id is not None else None),
+                 "reversible": new_id is not None},
+    })
+
+    data = {"mode": "confirm", "activityId": new_id, "filename": filename,
+            "method": method, "audited": True}
+    return success_envelope(f"archive {label}", account, data,
+                            params={"mode": "confirm"}, warnings=warnings)
+
+
+def _extract_import_activity_id(resp: Any) -> Any:
+    """Pull the new activityId out of an import/upload response (varied shapes)."""
+    if not isinstance(resp, dict):
+        return None
+    # DetailedImportResult shape: {"detailedImportResult": {"successes": [{"internalId": ...}]}}
+    dir_ = resp.get("detailedImportResult")
+    if isinstance(dir_, dict):
+        succ = dir_.get("successes") or []
+        if succ and isinstance(succ[0], dict):
+            return succ[0].get("internalId") or succ[0].get("activityId")
+    succ = resp.get("successes")
+    if isinstance(succ, list) and succ and isinstance(succ[0], dict):
+        return succ[0].get("internalId") or succ[0].get("activityId")
+    return resp.get("activityId")
+
+
+def cmd_import(args: Any) -> dict[str, Any]:
+    """gcoach archive import --file <path>. GATED (import_file). Non-destructive."""
+    return _cmd_archive(args, method="import_activity", label="import")
+
+
+def cmd_upload(args: Any) -> dict[str, Any]:
+    """gcoach archive upload --file <path>. GATED (import_file). Non-destructive."""
+    return _cmd_archive(args, method="upload_activity", label="upload")
+
+
 # ------------------------------- accessors ------------------------------- #
 
 
@@ -648,8 +1356,83 @@ def register(subparsers: Any, common: Any = None) -> dict[str, Any]:
     p_deb.add_argument("--save", action="store_true", help="Write memory/garmin/debriefs/<id>.json")
     p_deb.set_defaults(_handler=cmd_debrief)
 
+    # --- SP-7 reads: list / count / by-date / fordate / types --- #
+    p_ls = sub.add_parser("list", help="Recent activities + id fingerprint (READ)", parents=parents)
+    p_ls.add_argument("--limit", type=int, default=20, help="how many recent activities")
+    p_ls.add_argument("--type", default=None, help="filter by activity typeKey")
+    p_ls.set_defaults(_handler=cmd_list)
+
+    p_cnt = sub.add_parser("count", help="Total activity count (READ; before/after proof)", parents=parents)
+    p_cnt.set_defaults(_handler=cmd_count)
+
+    p_bd = sub.add_parser("by-date", help="Activities in a date range (READ)", parents=parents)
+    p_bd.add_argument("--start", default=None, help="YYYY-MM-DD")
+    p_bd.add_argument("--end", default=None, help="YYYY-MM-DD")
+    p_bd.add_argument("--type", default=None, help="filter by activity typeKey")
+    p_bd.set_defaults(_handler=cmd_by_date)
+
+    p_fd = sub.add_parser("fordate", help="Activities for one date (READ)", parents=parents)
+    p_fd.add_argument("--date", default="today", help="YYYY-MM-DD | today | yesterday")
+    p_fd.set_defaults(_handler=cmd_fordate)
+
+    p_ty = sub.add_parser("types", help="Valid activity types (READ)", parents=parents)
+    p_ty.set_defaults(_handler=cmd_types)
+
+    # --- SP-7 gated writes: create-manual / rename / retype / delete --- #
+    p_cm = sub.add_parser("create-manual", help="Create a [COACH-TEST] manual activity [GATED]", parents=parents)
+    p_cm.add_argument("--name", required=True, help="activity name (must start with [COACH-TEST])")
+    p_cm.add_argument("--sport", required=True, help="activity typeKey (e.g. running, strength_training)")
+    p_cm.add_argument("--start", default=None, help="start datetime 'YYYY-MM-DDTHH:MM:SS.000' (default now; Garmin rejects future dates)")
+    p_cm.add_argument("--duration-min", dest="duration_min", type=int, required=True, help="duration in minutes")
+    p_cm.add_argument("--distance-km", dest="distance_km", type=float, default=0.0, help="distance in km")
+    p_cm.add_argument("--tz", default="UTC", help="IANA timezone (default UTC)")
+    _add_gate_flags(p_cm)
+    p_cm.set_defaults(_handler=cmd_create_manual)
+
+    p_rn = sub.add_parser("rename", help="Rename a [COACH-TEST] activity [GATED]", parents=parents)
+    p_rn.add_argument("--id", required=True, help="activity id")
+    p_rn.add_argument("--name", required=True, help="new name (must stay [COACH-TEST])")
+    _add_gate_flags(p_rn)
+    p_rn.set_defaults(_handler=cmd_rename)
+
+    p_rt = sub.add_parser("retype", help="Change a [COACH-TEST] activity's type [GATED]", parents=parents)
+    p_rt.add_argument("--id", required=True, help="activity id")
+    p_rt.add_argument("--type", required=True, help="new activity typeKey")
+    _add_gate_flags(p_rt)
+    p_rt.set_defaults(_handler=cmd_retype)
+
+    p_dl = sub.add_parser("delete", help="Delete an activity WE created [GATED, DESTRUCTIVE]", parents=parents)
+    p_dl.add_argument("--id", required=True, help="activity id (must be coach-created)")
+    _add_gate_flags(p_dl, destructive=True)
+    p_dl.set_defaults(_handler=cmd_delete)
+
     handlers["activity"] = _dispatch_activity
+
+    # --- archive import / upload (separate top-level command group) --- #
+    pa = subparsers.add_parser(
+        "archive", help="Import/upload a FIT/GPX/TCX activity file (import_file) [GATED]",
+        parents=parents)
+    asub = pa.add_subparsers(dest="subcommand", metavar="<subcommand>")
+    p_imp = asub.add_parser("import", help="Import a file (not re-exported) [GATED]", parents=parents)
+    p_imp.add_argument("--file", required=True, help="path to a .fit/.gpx/.tcx file")
+    _add_gate_flags(p_imp)
+    p_imp.set_defaults(_handler=cmd_import)
+    p_up = asub.add_parser("upload", help="Upload a file [GATED]", parents=parents)
+    p_up.add_argument("--file", required=True, help="path to a .fit/.gpx/.tcx file")
+    _add_gate_flags(p_up)
+    p_up.set_defaults(_handler=cmd_upload)
+    handlers["archive"] = _dispatch_archive
+
     return handlers
+
+
+def _add_gate_flags(p: Any, destructive: bool = False) -> None:
+    p.add_argument("--preview", action="store_true", help="preview + mint a confirm token (no write)")
+    p.add_argument("--confirm", default=None, help="confirm token from a prior --preview")
+    if destructive:
+        p.add_argument("--echo", default=None, help="human-echo code shown in the destructive preview")
+    p.add_argument("--allow-real", dest="allow_real", action="store_true",
+                   help="(INERT in this sub-phase) reserved; never relaxes the synthetic/provenance guard")
 
 
 def _dispatch_activity(args: Any) -> dict[str, Any]:
@@ -658,6 +1441,14 @@ def _dispatch_activity(args: Any) -> dict[str, Any]:
         raise errors.BadInputError(
             "activity requires a subcommand: last | get | details | splits | "
             "typed-splits | split-summaries | weather | hr-zones | power-zones | "
-            "exercise-sets | gear | debrief"
+            "exercise-sets | gear | debrief | list | count | by-date | fordate | "
+            "types | create-manual | rename | retype | delete"
         )
+    return handler(args)
+
+
+def _dispatch_archive(args: Any) -> dict[str, Any]:
+    handler = getattr(args, "_handler", None)
+    if handler is None:
+        raise errors.BadInputError("archive requires a subcommand: import | upload")
     return handler(args)

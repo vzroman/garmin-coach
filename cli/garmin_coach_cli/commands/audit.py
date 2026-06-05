@@ -43,11 +43,20 @@ EVENT_FIELDS = [
     "garmin_workout_id", "garmin_scheduled_workout_id", "date", "sport", "name",
     "confirm_token_ref", "consent_state", "inputs_digest", "result", "undo",
     "is_test_artifact",
+    # Phase 3 canonical fields (SP-0): the generic Garmin object the write
+    # touched (activity/weigh-in/bp/gear/body-comp/hydration/file), its type, and
+    # a digest of the written value. Extras are already preserved after these.
+    "garmin_object_id", "object_type", "value_digest",
 ]
 
 WRITE_ACTIONS = {
     "upload_workout", "schedule_workout", "unschedule_workout",
     "delete_workout", "apply_window",
+    # Phase 3 fine-grained write actions (SP-0).
+    "edit_activity", "create_activity", "delete_activity",
+    "attach_gear", "remove_gear", "set_gear_default",
+    "add_hydration", "add_weigh_in", "delete_weigh_in", "add_body_composition",
+    "add_blood_pressure", "delete_blood_pressure", "import_file",
 }
 
 
@@ -200,6 +209,20 @@ def cmd_log(args: Any) -> dict[str, Any]:
         raise errors.BadInputError(f"event is not valid JSON: {exc}")
     if not isinstance(event, dict):
         raise errors.BadInputError("audit event must be a JSON object")
+    # SP-7 SECURITY: the public `audit log` CLI must NEVER be able to forge a
+    # write-path provenance record. A forged create_activity/import_file event
+    # for a real activityId would otherwise satisfy the delete provenance guard.
+    # Write-action events are appended ONLY by the gate's in-process
+    # append_event(...) call from within a confirmed write path — not here.
+    action = event.get("action")
+    if action in WRITE_ACTIONS:
+        raise errors.BadInputError(
+            f"refusing to manually append a write-action audit event "
+            f"({action!r}): write-path events are recorded only by the gated "
+            f"write commands themselves (their internal append_event call), "
+            f"never via `gcoach audit log`. Manually appending one would forge "
+            f"provenance (e.g. make a real activity appear coach-created and "
+            f"thus deletable). Allowed here: only non-write/informational events.")
     stored = append_event(event)
     return success_envelope(
         "audit log", args.account,
@@ -242,6 +265,8 @@ def cmd_undo_hints(args: Any) -> dict[str, Any]:
             "name": ev.get("name"),
             "garmin_workout_id": ev.get("garmin_workout_id"),
             "garmin_scheduled_workout_id": ev.get("garmin_scheduled_workout_id"),
+            "garmin_object_id": ev.get("garmin_object_id"),
+            "object_type": ev.get("object_type"),
             "is_test_artifact": ev.get("is_test_artifact"),
             "undo_command": undo.get("command"),
             "reversible": undo.get("reversible"),

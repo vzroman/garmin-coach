@@ -143,6 +143,79 @@ Pick exactly one and state it plainly:
 **recovery day** · **user check-in needed** (when objective data is conflicting
 or key inputs are missing — ask about sleep, soreness, illness, stress).
 
+## Subjective Check-In (S28) — ask brief, persist, fold in
+
+The objective signals here are often thin: **on this account HRV and sleep are
+usually NULL**, and even when present they can CONFLICT (e.g. good Body Battery
+but the athlete feels wrecked). When objective data is **missing or conflicting**,
+ask a **brief subjective check-in** (2-4 short questions), persist it, and combine
+it with your readiness classification.
+
+### When to ask
+
+Ask only when it changes the call:
+
+- a key objective input is **unavailable** (HRV/sleep null — the norm here), OR
+- the present signals **conflict** (e.g. low readiness score but normal RHR +
+  good Body Battery), OR
+- you are about to **reduce / move / cancel** today's session and want to confirm.
+
+If the objective picture is clear and consistent (clean green or clean red),
+don't pester — just classify.
+
+### What to ask (keep it to 2-4)
+
+Pick the few that matter for today: subjective sleep quality, overall soreness,
+RPE of yesterday's session, mood/motivation, time available, workout preference,
+and lifestyle factors (travel, alcohol, illness symptoms, heat).
+
+**Guardrail — keep it brief; sensitive only when relevant + opted in.** Do NOT
+ask about **pain location/severity** unless the athlete raised pain or you are
+adapting around an injury. Do NOT ask about **menstrual symptoms** unless the
+athlete has explicitly opted in / brought it up. Store these sensitive fields
+ONLY when the athlete actually provides them.
+
+### Persist it (memory only — no Garmin)
+
+Store the structured answers with `gcoach checkin` (writes
+`memory/garmin/checkins/<date>.json`; only the fields provided are stored):
+
+```bash
+# Example: bad sleep + sore legs, no objective HRV/sleep
+gcoach checkin add --sleep-subjective 3 --soreness 6 --illness   # illness flag if reported
+gcoach checkin show            # read today's check-in back
+gcoach checkin history --days 7
+```
+
+Available fields (all optional): `--soreness 0-10`, `--pain-location`,
+`--pain-severity 0-10` (sensitive), `--rpe 1-10`, `--mood 1-10`,
+`--motivation 1-10`, `--sleep-subjective 1-10`, `--travel`, `--alcohol`,
+`--illness`, `--heat`, `--time-available-min N`, `--workout-preference`,
+`--menstrual-symptoms` (sensitive, opt-in only), `--notes`.
+
+### Fold it into readiness
+
+Combine the subjective answers WITH the objective classification:
+
+- reported **illness symptoms** (fever, sore throat) → treat as a **red** input,
+  rest + conservative ramp + medical guardrails — regardless of green objective.
+- poor subjective sleep / high soreness / low motivation **corroborating** a
+  yellow/orange → strengthens the ease-off; nudge toward reduce/shorten/swap.
+- good subjective state **conflicting** a low-but-incomplete objective read (HRV/
+  sleep missing) → you may hold the planned session but keep confidence modest and
+  say which inputs you lacked.
+
+Always cite both: "training readiness unavailable (HRV+sleep null); you reported
+sleep 3/10 and sore legs → easy day."
+
+## Morning note / alerts (S29, cross-cutting)
+
+Alerts are **on-demand, cross-cutting** (no autonomous delivery, no cron). For the
+morning note you MAY run `gcoach alerts evaluate` (memory only — it reads the
+latest saved snapshot you just wrote with `--save`, no Garmin call) and surface
+the `morning-plan` and `data-quality` alerts. See
+`knowledge/garmin/alerts.md`. urgent-health alerts belong to garmin-health-monitor.
+
 ## S15 — TODAY's-workout ADAPTATION (draft, write-after-approval)
 
 After you classify readiness, **if there is a workout scheduled for today**, you

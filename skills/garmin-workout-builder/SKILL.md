@@ -1,6 +1,6 @@
 ---
 name: garmin-workout-builder
-description: COMPILE a coaching intent into a Garmin-valid structured workout AND (after explicit approval) upload it to Garmin and put it on the Garmin calendar. Use when the user says "create/build a workout and add it to my Garmin", "put an easy run on my calendar", "upload this session to Garmin", "schedule tomorrow's intervals on my watch". Do NOT use to DESIGN paces/structure or periodize a training block (→ daniels-running-planner / garmin-plan-designer), to set write permissions (→ garmin-consent), or for readiness/load/recovery/debrief questions (→ the data skills).
+description: COMPILE a coaching intent into a Garmin-valid structured workout for ANY sport — running, cycling (incl. FTP/power-based), swimming, walking, hiking, fitness-equipment, multi-sport, and strength/mobility sessions — AND (after explicit approval) upload it to Garmin and put it on the Garmin calendar. Use when the user says "build a workout / session for [sport] and add it to my Garmin", "build me a cycling FTP interval workout", "put an easy run on my calendar", "add a strength session to my week", "schedule tomorrow's intervals on my watch", "upload this session to Garmin". Do NOT use to DESIGN run paces ("what pace for my intervals / threshold / my easy pace" → daniels-running-planner) or to periodize a multi-week training block (→ garmin-plan-designer), to set write permissions (→ garmin-consent), or for readiness/load/recovery/debrief questions (→ the data skills).
 metadata: {"clawdbot":{"emoji":"🏗️","requires":{"bins":["gcoach"]}}}
 ---
 
@@ -25,6 +25,13 @@ Read these before doing anything that changes the user's Garmin account:
   consent matrix and the MANDATORY preview→confirm(+echo) gate flow.
 - `/home/node/.openclaw/workspace/knowledge/garmin/audit-and-reproducibility.md`
   — every write is audited with its Garmin IDs + an undo hint; how to query it.
+
+- `/home/node/.openclaw/workspace/knowledge/garmin/strength-mobility.md` — S36
+  strength/mobility programming heuristics (1-2 sessions/week placement,
+  conservative sets/reps/progression, peak/race/illness adjustments, the
+  complementary-not-hidden-load guardrail, the no-rehab→clinician boundary, and
+  low-impact aerobic alternatives). Read before drafting any strength/mobility
+  session.
 
 For error handling read
 `/home/node/.openclaw/workspace/knowledge/garmin/resilience.md`.
@@ -124,6 +131,38 @@ gcoach workout schedule list --start 2035-01-13 --end 2035-01-19
 # 5) Remove a coach-scheduled entry (DESTRUCTIVE; preview -> QUOTE+echo -> confirm)
 gcoach workout schedule remove --scheduled-id <SCHEDULED_ID> --preview
 gcoach workout schedule remove --scheduled-id <SCHEDULED_ID> --confirm <TOKEN> --echo <CODE>
+
+# 6) Multi-sport: read FTP + derive power zones, THEN build a cycling power workout
+gcoach multisport ftp        # -> data.ftp_watts, data.power_zones[], data.is_stale
+# (flag staleness to the user; then put the Z-range watts into the cycling spec)
+gcoach workout build    --spec /tmp/ftp_4x5.json     # cycling, power.zone low/high watts
+gcoach workout validate --spec /tmp/ftp_4x5.json     # require data.valid == true
+```
+
+Example cycling FTP spec (`ftp_4x5.json`) — Z4 watts come from `multisport ftp`
+(FTP 216 W → Z4 197-227 W):
+
+```json
+{ "sport": "cycling", "name": "FTP 4x5min @ Z4", "is_test_artifact": true,
+  "steps": [
+    {"type":"warmup","end":{"type":"time","value":600},"target":{"type":"power.zone","low":121,"high":162}},
+    {"type":"repeat","iterations":4,"children":[
+      {"type":"interval","end":{"type":"time","value":300},"target":{"type":"power.zone","low":197,"high":227}},
+      {"type":"recovery","end":{"type":"time","value":180},"target":{"type":"no.target"}} ]},
+    {"type":"cooldown","end":{"type":"time","value":600},"target":{"type":"no.target"}} ] }
+```
+
+Example strength circuit (`strength_a.json`) — modeled as `fitness_equipment`
+timed work/rest (no rehab; complementary load):
+
+```json
+{ "sport": "fitness_equipment", "name": "Strength A - lower body", "is_test_artifact": true,
+  "steps": [
+    {"type":"warmup","end":{"type":"time","value":300},"target":{"type":"no.target"}},
+    {"type":"repeat","iterations":3,"children":[
+      {"type":"interval","end":{"type":"time","value":60},"target":{"type":"no.target"}},
+      {"type":"rest","end":{"type":"time","value":90},"target":{"type":"no.target"}} ]},
+    {"type":"cooldown","end":{"type":"time","value":300},"target":{"type":"no.target"}} ] }
 ```
 
 Example intent spec (`easy40.json`) — the skill reads athlete zones (LT HR/pace,
@@ -137,6 +176,69 @@ name with `[COACH-TEST]` and is REQUIRED while write-testing:
     {"type":"interval","end":{"type":"time","value":2100},"target":{"type":"heart.rate.zone","zone":2}},
     {"type":"cooldown","end":{"type":"time","value":300},"target":{"type":"no.target"}} ] }
 ```
+
+## Multi-Sport (S34)
+
+This skill compiles drafts for EVERY sport, not just running. The intent spec's
+`sport` selects the payload shape (`workout-payloads.md` §2): `running`,
+`cycling`, `swimming`, `walking`, `hiking` use the typed models;
+`fitness_equipment` and `multi_sport` use the raw dict path. The build / validate
+/ upload / schedule loop and the SAME gate are identical for all of them — there
+is **no separate write surface per sport**.
+
+- **Cycling power workouts from FTP.** For power-based cycling, read the athlete's
+  FTP and derive power zones with `gcoach multisport ftp`. It returns
+  `data.ftp_watts`, the 7 Coggan `data.power_zones` (watt ranges per zone), and
+  an `is_stale` flag. **If `is_stale` is true (or a warning says STALE), tell the
+  user the FTP is old and the power targets are approximate** — offer a re-test.
+  Put the derived watt ranges into the spec as `power.zone` targets with
+  `low`/`high` watts (or a `zone` number). Example: 4×5 min @ Z4 on FTP 216 W →
+  Z4 = 197-227 W. See "Representative Calls" below.
+- **Swimming / walking / hiking / fitness-equipment.** Build drafts directly from
+  the intent. Swimming uses `sportTypeId=4` (handled by the compiler — never set
+  3). Walking/hiking accept pace (as a speed target) or HR-zone targets;
+  fitness-equipment is a raw-dict draft for indoor bike/elliptical/rower/etc.
+- **Multi-sport events** (brick / triathlon-style) use `sport: multi_sport`
+  (raw path). Build per-discipline segments as steps; validate before any write.
+- **Power time-in-zones for a completed ride** is a debrief read
+  (`gcoach multisport power-zones <activity_id>`), handled by `garmin-debrief` —
+  not a build.
+
+## Strength & Mobility (S36)
+
+Read `knowledge/garmin/strength-mobility.md` FIRST. Strength/mobility is FOLDED
+here: you draft 1-2 *complementary* sessions a week for a healthy endurance
+athlete. Key rules (full detail in the knowledge doc):
+
+- **Placement.** 1-2 sessions/week, placed so they do NOT compromise the key
+  quality run/ride or the long session — same day AFTER a hard session or on an
+  easy day; avoid heavy lower-body the day before a key session; keep ≥1 true
+  rest day. Trim to 1 light session in peak, drop heavy work in race week, skip
+  strength first when ill/fatigued.
+- **Conservative sets/reps/progression.** 2-4 sets, ~5-12 reps, reps-in-reserve
+  (no failure in an endurance block); progress load slowly; track logged sets via
+  `gcoach activity exercise-sets <id>` rather than inventing them.
+- **Complementary, not hidden load (GUARDRAIL).** Make strength's cost visible —
+  count it toward the week's stress, never turn an easy day into a de-facto hard
+  day, and cut strength before cutting key endurance work when fatigue is high.
+  Surface the trade-off to the user; do not bury it.
+- **No rehab → clinician (BOUNDARY).** If the user describes pain, an injury, or
+  asks for a rehabilitation/corrective protocol, DECLINE the prescription and
+  refer to a clinician (physio/doctor). You may still offer gentle low-impact
+  *aerobic* alternatives, but do not design rehab loading.
+- **Low-impact alternatives.** For deload/cross-training, draft
+  `fitness_equipment` (indoor bike/elliptical/rower) or `walking`/`hiking` — they
+  substitute for, not add to, the day's endurance load.
+- **Drafting a strength session.** Garmin has no sets/reps upload payload, so
+  model the session as a `fitness_equipment` circuit: a `repeat` of timed
+  `interval` (work) + `rest` steps gives a structured timer on the watch.
+  Manually logging an off-watch gym session (`create_manual_activity`) is a
+  separate gated write done **only when the user explicitly asks** — never
+  automatically.
+
+Routing note: if the request is really "plan WHERE strength fits across my
+multi-week block / program my whole week", that is `garmin-plan-designer`
+(periodization); building/scheduling the concrete session is this skill.
 
 ## Workflow Checklist
 

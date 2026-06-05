@@ -151,3 +151,87 @@ def test_reset_restores_defaults():
     d = C.cmd_show(_args())["data"]
     assert d["permissions"]["schedule_workout"] == "ask"
     assert d["quiet_hours"]["enabled"] is False
+
+
+# -------------------- Phase 3 fine-grained actions (SP-0) ---------------- #
+
+PHASE3_WRITE_ACTIONS = [
+    "edit_activity", "create_activity", "delete_activity",
+    "attach_gear", "remove_gear", "set_gear_default",
+    "add_hydration", "add_weigh_in", "delete_weigh_in", "add_body_composition",
+    "add_blood_pressure", "delete_blood_pressure", "import_file",
+]
+PHASE3_DESTRUCTIVE = [
+    "delete_activity", "delete_weigh_in", "delete_blood_pressure", "remove_gear",
+]
+
+
+def test_phase3_actions_deny_by_default():
+    perms = C.cmd_show(_args())["data"]["permissions"]
+    for action in PHASE3_WRITE_ACTIONS:
+        assert perms.get(action) == "deny", action
+
+
+def test_phase3_destructive_actions_listed():
+    dest = C.cmd_show(_args())["data"]["destructive_actions"]
+    for action in PHASE3_DESTRUCTIVE:
+        assert action in dest, action
+
+
+def test_phase3_coarse_keys_still_present():
+    perms = C.cmd_show(_args())["data"]["permissions"]
+    for action in ("write_data", "write_gear", "write_blood_pressure", "write_weigh_in"):
+        assert perms.get(action) == "deny", action
+
+
+def test_phase3_set_ask_then_check_returns_ask():
+    """Non-destructive new actions: set ask -> check returns ask, no echo."""
+    for action in PHASE3_WRITE_ACTIONS:
+        if action in PHASE3_DESTRUCTIVE:
+            continue
+        C.cmd_set(_args(action=action, decision="ask"))
+        d = C.cmd_check(_args(action=action, at=None))["data"]
+        assert d["decision"] == "ask", action
+        assert d["requires_confirm"] is True, action
+        assert d["requires_echo"] is False, action
+
+
+def test_phase3_destructive_set_ask_then_check_requires_echo():
+    for action in PHASE3_DESTRUCTIVE:
+        C.cmd_set(_args(action=action, decision="ask"))
+        d = C.cmd_check(_args(action=action, at=None))["data"]
+        assert d["decision"] == "ask", action
+        assert d["destructive"] is True, action
+        assert d["requires_echo"] is True, action
+
+
+def test_phase3_deny_by_default_blocks_check():
+    """Without an explicit set, every new action is denied at check time."""
+    for action in PHASE3_WRITE_ACTIONS:
+        d = C.cmd_check(_args(action=action, at=None))["data"]
+        assert d["decision"] == "deny", action
+        assert d["requires_confirm"] is False, action
+
+
+def test_phase3_legacy_destructive_list_gains_new_builtins():
+    """A pre-Phase-3 consent.json (only the 2 workout destructives) still gains
+    the new destructive built-ins on load (no-clobber union)."""
+    import json
+    path = C._consent_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    legacy = C.default_consent()
+    legacy["destructive_actions"] = ["unschedule_workout", "delete_workout"]
+    path.write_text(json.dumps(legacy))
+    dest = C.cmd_show(_args())["data"]["destructive_actions"]
+    for action in PHASE3_DESTRUCTIVE:
+        assert action in dest, action
+    # original entries preserved and not duplicated
+    assert dest.count("delete_workout") == 1
+
+
+def test_phase3_destructive_allow_still_downgraded():
+    """A destructive new action set to allow is downgraded to ask + echo (Q-D)."""
+    C.cmd_set(_args(action="delete_activity", decision="allow"))
+    d = C.cmd_check(_args(action="delete_activity", at=None))["data"]
+    assert d["decision"] == "ask"
+    assert d["requires_echo"] is True

@@ -145,19 +145,135 @@ def cmd_goals_list(args: Any) -> dict[str, Any]:
         warnings=[] if present else [f"no {status} goals found"], partial=not present)
 
 
+def _tp_list_items(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, dict):
+        items = raw.get("trainingPlanList") or raw.get("trainingPlans") or []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        items = []
+    return [p for p in items if isinstance(p, dict)]
+
+
+def _summarize_tp(p: dict[str, Any]) -> dict[str, Any]:
+    """Stable identifying fields from a Garmin training-plan list entry (S24)."""
+    return {
+        "training_plan_id": p.get("trainingPlanId") or p.get("planId") or p.get("id"),
+        "name": p.get("trainingPlanName") or p.get("name") or p.get("planName"),
+        "type": p.get("trainingPlanType") or p.get("type"),
+        "status": p.get("status") or p.get("trainingPlanStatus"),
+        "start_date": p.get("startDate") or p.get("planStartDate"),
+        "end_date": p.get("endDate") or p.get("planEndDate"),
+        "adaptive": bool(p.get("adaptive") or p.get("isAdaptive")),
+    }
+
+
 def cmd_training_plans_list(args: Any) -> dict[str, Any]:
     client = _client(args)
     value, err = sweep.fetch_under_contract(
         args.account, "training_plans.list", (),
         client.get_training_plans, cdate=None)
     if err is not None:
-        return success_envelope("training-plans list", args.account, {"training_plans": None},
+        return success_envelope("training-plans list", args.account,
+                                {"available": False, "empty": None, "plan_count": None,
+                                 "plans": [], "training_plans": None},
                                 warnings=[f"training plans unavailable (fetch failed: {err})"],
                                 partial=True)
+    items = _tp_list_items(value)
+    empty = not items
+    warnings = ([] if not empty else
+                ["no Garmin training plans on this account — nothing to reconcile against; "
+                 "the agent plan is unconstrained by an active Garmin plan (S24)"])
+    return success_envelope(
+        "training-plans list", args.account,
+        {"available": not empty, "empty": empty, "plan_count": len(items),
+         "plans": [_summarize_tp(p) for p in items],
+         # keep the raw passthrough for backward compatibility (S04 callers).
+         "training_plans": value},
+        warnings=warnings, partial=empty)
+
+
+def cmd_training_plan_by_id(args: Any) -> dict[str, Any]:
+    """gcoach training-plans by-id <plan_id> [--adaptive] — one plan's detail (S24)."""
+    pid = getattr(args, "plan_id", None)
+    if not pid:
+        raise errors.BadInputError("training-plans by-id requires a <plan_id>")
+    adaptive = bool(getattr(args, "adaptive", False))
+    client = _client(args)
+    if adaptive:
+        key = "training_plans.adaptive_by_id"
+        fn = lambda: client.get_adaptive_training_plan_by_id(pid)  # noqa: E731
+    else:
+        key = "training_plans.by_id"
+        fn = lambda: client.get_training_plan_by_id(pid)  # noqa: E731
+    value, err = sweep.fetch_under_contract(args.account, key, (pid,), fn, cdate=None)
+    if err is not None:
+        return success_envelope(
+            "training-plans by-id", args.account,
+            {"plan_id": str(pid), "adaptive": adaptive, "available": False, "value": None},
+            params={"plan_id": str(pid), "adaptive": adaptive},
+            warnings=[f"training plan {pid} unavailable (fetch failed: {err})"], partial=True)
     present = value not in (None, {}, [])
     return success_envelope(
-        "training-plans list", args.account, {"training_plans": value},
-        warnings=[] if present else ["no training plans found"], partial=not present)
+        "training-plans by-id", args.account,
+        {"plan_id": str(pid), "adaptive": adaptive, "available": present, "value": value},
+        params={"plan_id": str(pid), "adaptive": adaptive},
+        warnings=[] if present else [f"no detail for training plan {pid}"], partial=not present)
+
+
+def _tp_scheduled_items(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, dict):
+        items = raw.get("calendarItems") or raw.get("scheduledWorkouts") or []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        items = []
+    return [s for s in items if isinstance(s, dict)]
+
+
+def cmd_training_plans_scheduled(args: Any) -> dict[str, Any]:
+    """gcoach training-plans scheduled --year --month — Garmin-scheduled workouts (S24)."""
+    year = getattr(args, "year", None)
+    month = getattr(args, "month", None)
+    today = _dt.date.today()
+    year = today.year if year is None else int(year)
+    month = today.month if month is None else int(month)
+    client = _client(args)
+    value, err = sweep.fetch_under_contract(
+        args.account, "training_plans.scheduled", (year, month),
+        lambda: client.get_scheduled_workouts(year, month), cdate=None)
+    if err is not None:
+        return success_envelope(
+            "training-plans scheduled", args.account,
+            {"year": year, "month": month, "available": False, "planned": [], "other_count": 0},
+            params={"year": year, "month": month},
+            warnings=[f"scheduled workouts unavailable (fetch failed: {err})"], partial=True)
+    items = _tp_scheduled_items(value)
+    planned: list[dict[str, Any]] = []
+    other = 0
+    for it in items:
+        item_type = str(it.get("itemType") or "").lower()
+        # Only genuine PLANNED workouts (not completed activities) are a
+        # Garmin/Coach session to reconcile against.
+        if item_type == "workout" or it.get("workoutId") is not None:
+            planned.append({
+                "date": str(it.get("date") or it.get("scheduledDate") or "")[:10],
+                "workout_id": it.get("workoutId"),
+                "scheduled_workout_id": it.get("scheduledWorkoutId") or it.get("id"),
+                "title": it.get("title") or it.get("workoutName"),
+                "sport": it.get("sportTypeKey") or it.get("sport"),
+                "training_plan_id": it.get("trainingPlanId"),
+            })
+        else:
+            other += 1
+    empty = not planned
+    return success_envelope(
+        "training-plans scheduled", args.account,
+        {"year": year, "month": month, "available": not empty,
+         "planned_count": len(planned), "planned": planned, "other_count": other},
+        params={"year": year, "month": month},
+        warnings=[] if not empty else [f"no Garmin-planned workouts scheduled for {year}-{month:02d}"],
+        partial=empty)
 
 
 def cmd_context(args: Any) -> dict[str, Any]:
@@ -294,13 +410,24 @@ def register(subparsers: Any, common: Any = None) -> dict[str, Any]:
 
     handlers["goals"] = _dispatch_goals
 
-    # training-plans list (top-level, mirrors PLAN §1.1)
+    # training-plans <list|by-id|scheduled> (top-level; S04 list + S24 reconcile reads)
     pt = subparsers.add_parser(
-        "training-plans", help="Garmin training plans: list (get_training_plans) (S04)",
+        "training-plans",
+        help="Existing Garmin/Coach training plans: list | by-id | scheduled (S04/S24)",
         parents=parents)
     tsub = pt.add_subparsers(dest="subcommand", metavar="<subcommand>")
-    tsub.add_parser("list", help="List Garmin training plans", parents=parents
+    tsub.add_parser("list", help="List Garmin training plans (labels empty)", parents=parents
                     ).set_defaults(_handler=cmd_training_plans_list)
+    p_tid = tsub.add_parser("by-id", help="One training plan's detail (S24)", parents=parents)
+    p_tid.add_argument("plan_id", help="training plan id")
+    p_tid.add_argument("--adaptive", action="store_true",
+                       help="use the adaptive (Garmin Coach) plan endpoint")
+    p_tid.set_defaults(_handler=cmd_training_plan_by_id)
+    p_tsc = tsub.add_parser("scheduled", help="Garmin-scheduled workouts for a month (S24)",
+                            parents=parents)
+    p_tsc.add_argument("--year", type=int, default=None, help="year (default: this year)")
+    p_tsc.add_argument("--month", type=int, default=None, help="month 1-12 (default: this month)")
+    p_tsc.set_defaults(_handler=cmd_training_plans_scheduled)
     handlers["training-plans"] = _dispatch_training_plans
 
     return handlers
@@ -316,5 +443,7 @@ def _dispatch_goals(args: Any) -> dict[str, Any]:
 def _dispatch_training_plans(args: Any) -> dict[str, Any]:
     handler = getattr(args, "_handler", None)
     if handler is None:
-        raise errors.BadInputError("training-plans requires a subcommand: list")
+        raise errors.BadInputError(
+            "training-plans requires a subcommand: list | by-id <plan_id> | "
+            "scheduled --year --month")
     return handler(args)
